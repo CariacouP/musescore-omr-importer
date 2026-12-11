@@ -15,7 +15,9 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from omr_engines.base import OmrEngineError, validate_musicxml
-from omr_engines.musicxml_postprocess import postprocess_musicxml
+from omr_engines.concordance_verifier import verify_score_concordance
+from omr_engines.musicxml_postprocess import run_hybrid_postprocess
+from omr_engines.pdf_exporter import export_musicxml_to_pdf
 from omr_engines.pdf_utils import prepare_input_images
 from omr_engines.registry import get_engine, list_engines
 
@@ -24,8 +26,7 @@ def normalize_input_path(raw: str) -> Path:
     """Convert a local path or file:// URL (macOS/Linux/Windows, spaces/accents) into a Path."""
     text = raw.strip()
     if text.startswith("file://"):
-        parsed = urlparse(text)
-        text = unquote(parsed.path)
+        text = unquote(urlparse(text).path)
         if re.match(r"^/[A-Za-z]:/", text):
             text = text[1:]
     return Path(text).expanduser().resolve()
@@ -42,10 +43,7 @@ def write_status(status_file: Path | None, payload: dict[str, Any]) -> None:
     if status_file is None:
         return
     status_file.parent.mkdir(parents=True, exist_ok=True)
-    enriched = {
-        **payload,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    enriched = {**payload, "updated_at": datetime.now(timezone.utc).isoformat()}
     tmp_path = status_file.with_suffix(status_file.suffix + ".tmp")
     tmp_path.write_text(json.dumps(enriched, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp_path.replace(status_file)
@@ -60,8 +58,13 @@ def run_omr_pipeline(
     keep_temp: bool = False,
     refine_lyrics: bool = True,
     strip_articulations: bool = False,
+    ocr_text: bool = True,
+    mark_uncertain: bool = False,
+    scan_annotations: bool = False,
+    export_pdf: bool = False,
+    verify_concordance: bool = False,
 ) -> Path:
-    """Execute full OMR conversion and clean up intermediate artifacts."""
+    """Execute full OMR conversion, hybrid OCR reconciliation, and cleanup."""
     input_path = normalize_input_path(input_raw)
     output_root = normalize_input_path(output_dir_raw)
     output_root.mkdir(parents=True, exist_ok=True)
@@ -71,64 +74,66 @@ def run_omr_pipeline(
     work_dir = Path(tempfile.mkdtemp(prefix=f"omr_{stem}_", dir=str(output_root)))
 
     try:
-        write_status(
-            status_file,
-            {
-                "status": "running",
-                "stage": "preparing_input",
-                "message": f"Preparing input: {input_path.name}",
-                "engine": engine_name,
-            },
-        )
+        write_status(status_file, {
+            "status": "running", "stage": "preparing_input",
+            "message": f"Preparing input: {input_path.name}", "engine": engine_name,
+        })
         image_paths = prepare_input_images(input_path, work_dir, dpi=dpi)
 
         engine = get_engine(engine_name)
-        write_status(
-            status_file,
-            {
-                "status": "running",
-                "stage": "running_omr",
-                "message": f"Running {engine.name} on {len(image_paths)} page(s)...",
-                "engine": engine.name,
-                "pages": len(image_paths),
-            },
-        )
+        write_status(status_file, {
+            "status": "running", "stage": "running_omr",
+            "message": f"Running {engine.name} on {len(image_paths)} page(s)...",
+            "engine": engine.name, "pages": len(image_paths),
+        })
         result = engine.run(
-            image_paths=image_paths,
-            work_dir=work_dir,
-            output_path=final_musicxml,
-            source_input=input_path,
+            image_paths=image_paths, work_dir=work_dir, output_path=final_musicxml, source_input=input_path,
         )
-        postprocess_musicxml(
-            result.output_musicxml,
-            source_input=input_path,
-            refine_lyrics=refine_lyrics,
-            remove_articulations=strip_articulations,
+        run_hybrid_postprocess(
+            result.output_musicxml, image_paths=image_paths, geometries=result.geometries,
+            source_input=input_path, dpi=dpi, ocr_text=ocr_text, refine_lyrics=refine_lyrics,
+            strip_articulations=strip_articulations, mark_uncertain=mark_uncertain, scan_annotations=scan_annotations,
         )
         validate_musicxml(result.output_musicxml)
 
-        write_status(
-            status_file,
-            {
-                "status": "done",
-                "stage": "completed",
-                "message": f"MusicXML generated: {result.output_musicxml.name}",
-                "engine": result.engine,
-                "output_musicxml": str(result.output_musicxml),
-                "pages": result.pages_processed,
-            },
-        )
+        done_payload: dict[str, Any] = {
+            "status": "done", "stage": "completed",
+            "message": f"MusicXML generated: {result.output_musicxml.name}",
+            "engine": result.engine, "output_musicxml": str(result.output_musicxml),
+            "pages": result.pages_processed,
+        }
+        if export_pdf or verify_concordance:
+            write_status(status_file, {
+                "status": "running", "stage": "exporting_pdf",
+                "message": "Exporting rendered PDF via MuseScore...", "engine": result.engine,
+            })
+            rendered_pdf = export_musicxml_to_pdf(result.output_musicxml, output_root / f"{stem}_rendered.pdf")
+            done_payload["rendered_pdf"] = str(rendered_pdf)
+            if verify_concordance:
+                write_status(status_file, {
+                    "status": "running", "stage": "verifying_concordance",
+                    "message": "Verifying concordance vs original...", "engine": result.engine,
+                })
+                rep = verify_score_concordance(
+                    input_path, image_paths, rendered_pdf, result.output_musicxml, orig_dpi=dpi,
+                )
+                conc_file = output_root / f"{stem}_concordance.json"
+                conc_file.write_text(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+                done_payload["concordance_file"] = str(conc_file)
+                done_payload["concordance_score"] = rep.overall_score
+                done_payload["concordance_summary"] = (
+                    f"Concordance {int(round(rep.overall_score * 100))}% "
+                    f"(title {int(round(rep.title.score * 100))}%, author {int(round(rep.author.score * 100))}%, "
+                    f"lyrics {int(round(rep.lyrics.score * 100))}%, annot {int(round(rep.annotations.score * 100))}%, "
+                    f"notes {int(round(rep.notes.score * 100))}%)"
+                )
+
+        write_status(status_file, done_payload)
         return result.output_musicxml
     except Exception as exc:
-        write_status(
-            status_file,
-            {
-                "status": "error",
-                "stage": "failed",
-                "message": str(exc),
-                "engine": engine_name,
-            },
-        )
+        write_status(status_file, {
+            "status": "error", "stage": "failed", "message": str(exc), "engine": engine_name,
+        })
         raise
     finally:
         if not keep_temp and work_dir.exists():
@@ -142,49 +147,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("input_file", nargs="?", help="Path or file:// URL to input PDF/PNG/JPG.")
     parser.add_argument("output_dir", nargs="?", help="Destination folder for the generated .musicxml.")
+    parser.add_argument("--job-file", type=Path, default=None, help="Optional JSON job file.")
     parser.add_argument(
-        "--job-file",
-        type=Path,
-        default=None,
-        help="Optional JSON job file (used by MuseScore QML zero-arg launcher).",
+        "--job-file-temp", action="store_true",
+        help="Read musescore_omr_job.json from the OS temp directory.",
+    )
+    parser.add_argument("--engine", default="homr", choices=list_engines(), help="OMR backend (default: homr).")
+    parser.add_argument("--status-file", type=Path, default=None, help="Optional JSON status file path.")
+    parser.add_argument("--dpi", type=int, default=300, help="PDF rasterization DPI (default: 300).")
+    parser.add_argument("--keep-temp", action="store_true", help="Keep temporary rendered images.")
+    parser.add_argument("--no-refine-lyrics", action="store_true", help="Disable PDF text lyric refinement.")
+    parser.add_argument("--no-ocr-text", action="store_true", help="Disable PDF/RapidOCR spatial text extraction.")
+    parser.add_argument("--strip-articulations", action="store_true", help="Strip stray articulations/ornaments.")
+    parser.add_argument(
+        "--mark-uncertain", action="store_true",
+        help="Insert visible @check annotations in measures with unresolved rhythm/lyric issues.",
     )
     parser.add_argument(
-        "--job-file-temp",
-        action="store_true",
-        help="Read musescore_omr_job.json from the OS temp directory (matches Qt FileIO.tempPath).",
+        "--scan-annotations", action="store_true",
+        help="Also run image OCR on digital PDFs to capture handwritten annotations and chords.",
     )
+    parser.add_argument("--export-pdf", action="store_true", help="Export rendered PDF via MuseScore 4.")
     parser.add_argument(
-        "--engine",
-        default="homr",
-        choices=list_engines(),
-        help="OMR backend to use (default: homr).",
-    )
-    parser.add_argument(
-        "--status-file",
-        type=Path,
-        default=None,
-        help="Optional JSON status file path for MuseScore QML polling.",
-    )
-    parser.add_argument(
-        "--dpi",
-        type=int,
-        default=300,
-        help="PDF rasterization DPI (default: 300).",
-    )
-    parser.add_argument(
-        "--keep-temp",
-        action="store_true",
-        help="Keep temporary rendered images for debugging.",
-    )
-    parser.add_argument(
-        "--no-refine-lyrics",
-        action="store_true",
-        help="Disable PDF text lyric typo/hyphen refinement.",
-    )
-    parser.add_argument(
-        "--strip-articulations",
-        action="store_true",
-        help="Strip stray articulations and ornaments (useful for vocal scores).",
+        "--verify-concordance", action="store_true",
+        help="Export rendered PDF and write original-vs-rendered concordance report JSON.",
     )
     return parser.parse_args(argv)
 
@@ -192,19 +178,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     args = parse_args(argv)
-    input_raw = args.input_file
-    output_dir_raw = args.output_dir
-    engine_name = args.engine
-    status_file = args.status_file
-    dpi = args.dpi
-    keep_temp = args.keep_temp
+    input_raw, output_dir_raw = args.input_file, args.output_dir
+    engine_name, status_file, dpi, keep_temp = args.engine, args.status_file, args.dpi, args.keep_temp
     refine_lyrics = not args.no_refine_lyrics
     strip_articulations = args.strip_articulations
+    ocr_text = not args.no_ocr_text
+    mark_uncertain = args.mark_uncertain
+    scan_annotations = args.scan_annotations
+    export_pdf = args.export_pdf
+    verify_concordance = args.verify_concordance
 
-    job_file = args.job_file
-    if args.job_file_temp:
-        job_file = Path(tempfile.gettempdir()) / "musescore_omr_job.json"
-
+    job_file = (
+        Path(tempfile.gettempdir()) / "musescore_omr_job.json"
+        if args.job_file_temp
+        else args.job_file
+    )
     if job_file is not None:
         job_data = json.loads(job_file.read_text(encoding="utf-8"))
         input_raw = job_data.get("input_file")
@@ -215,6 +203,11 @@ def main(argv: list[str] | None = None) -> int:
         dpi = int(job_data.get("dpi", dpi))
         refine_lyrics = bool(job_data.get("refine_lyrics", refine_lyrics))
         strip_articulations = bool(job_data.get("strip_articulations", strip_articulations))
+        ocr_text = bool(job_data.get("ocr_text", ocr_text))
+        mark_uncertain = bool(job_data.get("mark_uncertain", mark_uncertain))
+        scan_annotations = bool(job_data.get("scan_annotations", scan_annotations))
+        export_pdf = bool(job_data.get("export_pdf", export_pdf))
+        verify_concordance = bool(job_data.get("verify_concordance", verify_concordance))
 
     if not input_raw or not output_dir_raw:
         print("ERROR: input_file and output_dir are required (or pass --job-file).", file=sys.stderr)
@@ -222,14 +215,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         output_path = run_omr_pipeline(
-            input_raw=input_raw,
-            output_dir_raw=output_dir_raw,
-            engine_name=engine_name,
-            status_file=status_file,
-            dpi=dpi,
-            keep_temp=keep_temp,
-            refine_lyrics=refine_lyrics,
-            strip_articulations=strip_articulations,
+            input_raw=input_raw, output_dir_raw=output_dir_raw, engine_name=engine_name,
+            status_file=status_file, dpi=dpi, keep_temp=keep_temp,
+            refine_lyrics=refine_lyrics, strip_articulations=strip_articulations,
+            ocr_text=ocr_text, mark_uncertain=mark_uncertain, scan_annotations=scan_annotations,
+            export_pdf=export_pdf, verify_concordance=verify_concordance,
         )
     except (OmrEngineError, OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

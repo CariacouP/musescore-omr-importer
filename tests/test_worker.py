@@ -167,7 +167,7 @@ def test_homr_engine_invokes_cli_and_copies_merged_musicxml(tmp_path: Path) -> N
         proc.stdout = ""
         return proc
 
-    engine = HomrEngine()
+    engine = HomrEngine(use_direct_api=False)
     with patch("omr_engines.homr_engine.subprocess.run", side_effect=fake_run) as mock_run:
         res = engine.run([p1, p2], tmp_path, out_xml)
 

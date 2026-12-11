@@ -21,7 +21,7 @@ MuseScore {
     requiresScore: false
 
     width: 600
-    height: 410
+    height: 525
 
     property string pluginDir: ""
     property string inputFilePath: ""
@@ -122,8 +122,13 @@ MuseScore {
             output_dir: outDir,
             engine: engine,
             status_file: statusFilePath,
+            ocr_text: checkOcrText.checked,
+            scan_annotations: checkScanAnnotations.checked,
             refine_lyrics: checkRefineLyrics.checked,
-            strip_articulations: checkStripArticulations.checked
+            strip_articulations: checkStripArticulations.checked,
+            mark_uncertain: checkMarkUncertain.checked,
+            export_pdf: checkExportVerify.checked,
+            verify_concordance: checkExportVerify.checked
         }))
         if (!jobWritten) {
             setStatus("Could not write job file: " + jobFilePath, "#c0392b")
@@ -139,7 +144,11 @@ MuseScore {
 
         lastCommand = "\"" + pythonBin + "\" \"" + workerScript + "\" \"" +
                       inputPath + "\" \"" + outDir + "\" --engine " + engine +
-                      " --status-file \"" + statusFilePath + "\""
+                      " --status-file \"" + statusFilePath + "\"" +
+                      (checkOcrText.checked ? "" : " --no-ocr-text") +
+                      (checkScanAnnotations.checked ? " --scan-annotations" : "") +
+                      (checkMarkUncertain.checked ? " --mark-uncertain" : "") +
+                      (checkExportVerify.checked ? " --export-pdf --verify-concordance" : "")
 
         isRunning = true
         elapsedSeconds = 0
@@ -197,10 +206,11 @@ MuseScore {
             }
             setStatus("Opening MusicXML in MuseScore: " + xmlPath, "#15803d")
             var score = readScore(xmlPath)
+            var extraInfo = data.concordance_summary ? ("\n" + data.concordance_summary) : ""
             if (score) {
-                setStatus("Imported successfully: " + xmlPath, "#15803d")
+                setStatus("Imported successfully: " + xmlPath + extraInfo, "#15803d")
             } else {
-                setStatus("MusicXML saved at " + xmlPath + " (open manually if tab did not appear).", "#b45309")
+                setStatus("MusicXML saved at " + xmlPath + extraInfo, "#b45309")
             }
             return
         }
@@ -335,6 +345,20 @@ MuseScore {
         }
 
         CheckBox {
+            id: checkOcrText
+            text: "Extract lyrics, chords & annotations (PDF text / RapidOCR)"
+            checked: true
+            enabled: !isRunning
+        }
+
+        CheckBox {
+            id: checkScanAnnotations
+            text: "Also scan image for handwritten annotations on PDFs"
+            checked: false
+            enabled: !isRunning && checkOcrText.checked
+        }
+
+        CheckBox {
             id: checkRefineLyrics
             text: "Refine lyrics & restore hyphens from PDF text layer"
             checked: true
@@ -344,6 +368,20 @@ MuseScore {
         CheckBox {
             id: checkStripArticulations
             text: "Strip stray articulations / ornaments (vocal score cleanup)"
+            checked: false
+            enabled: !isRunning
+        }
+
+        CheckBox {
+            id: checkMarkUncertain
+            text: "Mark uncertain measures (@check in red)"
+            checked: false
+            enabled: !isRunning
+        }
+
+        CheckBox {
+            id: checkExportVerify
+            text: "Export final PDF & verify concordance vs original"
             checked: false
             enabled: !isRunning
         }

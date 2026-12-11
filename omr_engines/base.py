@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 import xml.etree.ElementTree as ET
 
 
@@ -20,6 +21,7 @@ class OmrResult:
     input_path: Path
     output_musicxml: Path
     pages_processed: int
+    geometries: tuple[Any, ...] = ()
 
 
 def validate_musicxml(path: Path) -> None:

@@ -8,12 +8,16 @@ import subprocess
 import sys
 
 from omr_engines.base import OmrEngine, OmrEngineError, OmrResult, validate_musicxml
+from omr_engines.homr_geometry import run_homr_direct
 
 
 class HomrEngine(OmrEngine):
-    """Runs homr CLI from the active virtual environment."""
+    """Runs homr directly via Python API (capturing geometry) with CLI fallback."""
 
     name = "homr"
+
+    def __init__(self, use_direct_api: bool = True) -> None:
+        self.use_direct_api = use_direct_api
 
     def _resolve_command(self) -> list[str]:
         bin_dir = Path(sys.executable).parent
@@ -46,6 +50,25 @@ class HomrEngine(OmrEngine):
         if not image_paths:
             raise OmrEngineError("No input images supplied to homr.")
 
+        if self.use_direct_api:
+            try:
+                produced_path, geometries = run_homr_direct(image_paths, work_dir, output_path)
+                validate_musicxml(produced_path)
+                return OmrResult(
+                    engine=self.name,
+                    input_path=image_paths[0],
+                    output_musicxml=produced_path,
+                    pages_processed=len(image_paths),
+                    geometries=tuple(geometries),
+                )
+            except ImportError:
+                pass
+            except Exception as exc:
+                raise OmrEngineError(f"homr direct execution failed: {exc}") from exc
+
+        return self._run_cli_fallback(image_paths, output_path)
+
+    def _run_cli_fallback(self, image_paths: list[Path], output_path: Path) -> OmrResult:
         cmd = [*self._resolve_command(), *[str(p) for p in image_paths]]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
