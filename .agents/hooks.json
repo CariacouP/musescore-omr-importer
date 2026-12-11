@@ -1,0 +1,17 @@
+{
+  "line-limit-and-syntax-guard": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/line_limit_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

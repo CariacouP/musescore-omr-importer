@@ -1,0 +1,24 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OMR outputs and temporary artifacts
+omr_output/
+.omr_tmp/
+.omr_job.json
+.omr_status.json
+musescore_omr_job.json
+musescore_omr_status.json
+*.musicxml
+*.mxl
+*.xml
+!tests/fixtures/*.musicxml
+
+# macOS / Editor
+.DS_Store
+.vscode/
+.idea/

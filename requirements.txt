@@ -1,0 +1,5 @@
+# Pinned Python 3.11+ dependencies for musescore-omr-importer (macOS Apple Silicon)
+# Install with: uv pip install --python .venv/bin/python -r requirements.txt
+homr[cpu]==1.0.0
+pypdfium2==5.15.2
+pytest==9.2.0
