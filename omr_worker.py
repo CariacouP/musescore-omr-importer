@@ -89,11 +89,12 @@ def run_omr_pipeline(
         result = engine.run(
             image_paths=image_paths, work_dir=work_dir, output_path=final_musicxml, source_input=input_path,
         )
-        run_hybrid_postprocess(
-            result.output_musicxml, image_paths=image_paths, geometries=result.geometries,
-            source_input=input_path, dpi=dpi, ocr_text=ocr_text, refine_lyrics=refine_lyrics,
-            strip_articulations=strip_articulations, mark_uncertain=mark_uncertain, scan_annotations=scan_annotations,
-        )
+        if result.engine != "not_angka":
+            run_hybrid_postprocess(
+                result.output_musicxml, image_paths=image_paths, geometries=result.geometries,
+                source_input=input_path, dpi=dpi, ocr_text=ocr_text, refine_lyrics=refine_lyrics,
+                strip_articulations=strip_articulations, mark_uncertain=mark_uncertain, scan_annotations=scan_annotations,
+            )
         validate_musicxml(result.output_musicxml)
 
         done_payload: dict[str, Any] = {
@@ -103,30 +104,34 @@ def run_omr_pipeline(
             "pages": result.pages_processed,
         }
         if export_pdf or verify_concordance:
-            write_status(status_file, {
-                "status": "running", "stage": "exporting_pdf",
-                "message": "Exporting rendered PDF via MuseScore...", "engine": result.engine,
-            })
-            rendered_pdf = export_musicxml_to_pdf(result.output_musicxml, output_root / f"{stem}_rendered.pdf")
-            done_payload["rendered_pdf"] = str(rendered_pdf)
-            if verify_concordance:
+            try:
                 write_status(status_file, {
-                    "status": "running", "stage": "verifying_concordance",
-                    "message": "Verifying concordance vs original...", "engine": result.engine,
+                    "status": "running", "stage": "exporting_pdf",
+                    "message": "Exporting rendered PDF via MuseScore...", "engine": result.engine,
                 })
-                rep = verify_score_concordance(
-                    input_path, image_paths, rendered_pdf, result.output_musicxml, orig_dpi=dpi,
-                )
-                conc_file = output_root / f"{stem}_concordance.json"
-                conc_file.write_text(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-                done_payload["concordance_file"] = str(conc_file)
-                done_payload["concordance_score"] = rep.overall_score
-                done_payload["concordance_summary"] = (
-                    f"Concordance {int(round(rep.overall_score * 100))}% "
-                    f"(title {int(round(rep.title.score * 100))}%, author {int(round(rep.author.score * 100))}%, "
-                    f"lyrics {int(round(rep.lyrics.score * 100))}%, annot {int(round(rep.annotations.score * 100))}%, "
-                    f"notes {int(round(rep.notes.score * 100))}%)"
-                )
+                rendered_pdf = export_musicxml_to_pdf(result.output_musicxml, output_root / f"{stem}_rendered.pdf")
+                done_payload["rendered_pdf"] = str(rendered_pdf)
+                if verify_concordance:
+                    write_status(status_file, {
+                        "status": "running", "stage": "verifying_concordance",
+                        "message": "Verifying concordance vs original...", "engine": result.engine,
+                    })
+                    rep = verify_score_concordance(
+                        input_path, image_paths, rendered_pdf, result.output_musicxml, orig_dpi=dpi,
+                    )
+                    conc_file = output_root / f"{stem}_concordance.json"
+                    conc_file.write_text(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+                    done_payload["concordance_file"] = str(conc_file)
+                    done_payload["concordance_score"] = rep.overall_score
+                    done_payload["concordance_summary"] = (
+                        f"Concordance {int(round(rep.overall_score * 100))}% "
+                        f"(title {int(round(rep.title.score * 100))}%, author {int(round(rep.author.score * 100))}%, "
+                        f"lyrics {int(round(rep.lyrics.score * 100))}%, annot {int(round(rep.annotations.score * 100))}%, "
+                        f"notes {int(round(rep.notes.score * 100))}%)"
+                    )
+            except Exception as exc:
+                done_payload["export_warning"] = str(exc)
+                done_payload["message"] = f"{done_payload['message']} (PDF/concordance warning: {exc})"
 
         write_status(status_file, done_payload)
         return result.output_musicxml

@@ -69,7 +69,7 @@ def test_normalize_input_path_strips_windows_file_url_leading_slash() -> None:
 
 
 def test_registry_lists_and_resolves_engines() -> None:
-    assert set(list_engines()) == {"homr", "oemer", "audiveris"}
+    assert set(list_engines()) == {"homr", "oemer", "audiveris", "not_angka"}
     assert get_engine("homr").name == "homr"
     with pytest.raises(OmrEngineError, match="Unknown OMR engine"):
         get_engine("unknown_backend")

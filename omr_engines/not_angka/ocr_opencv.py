@@ -1,0 +1,1027 @@
+"""100% offline OpenCV + RapidOCR (lightweight ONNX, ~15 MB) OMR engine with Tesseract fallback."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .dsl import normalize_ocr_text
+from .preprocess import PageLayout, SystemCrop, VoiceBand
+
+_RAPIDOCR_INSTANCE: Any = None
+_RAPIDOCR_CHECKED: bool = False
+
+
+def _get_rapidocr() -> Any:
+    """Return cached RapidOCR instance if installed (lightweight ONNX, ~15 MB), else None."""
+    global _RAPIDOCR_INSTANCE, _RAPIDOCR_CHECKED
+    if not _RAPIDOCR_CHECKED:
+        _RAPIDOCR_CHECKED = True
+        try:
+            from rapidocr import RapidOCR  # type: ignore
+
+            _RAPIDOCR_INSTANCE = RapidOCR()
+        except Exception:
+            _RAPIDOCR_INSTANCE = None
+    return _RAPIDOCR_INSTANCE
+
+
+def find_tesseract() -> Optional[str]:
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _detect_tesseract_langs(tesseract_bin: str) -> str:
+    res = subprocess.run([tesseract_bin, "--list-langs"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    out = res.stdout.decode("utf-8", errors="ignore") + "\n" + res.stderr.decode("utf-8", errors="ignore")
+    langs = {line.strip() for line in out.splitlines() if line.strip() and not line.startswith("List of")}
+    if "ind" in langs and "eng" in langs:
+        return "ind+eng"
+    if "eng" in langs:
+        return "eng"
+    return next(iter(langs), "eng")
+
+
+def _run_tesseract_image(
+    tesseract_bin: str,
+    img: np.ndarray,
+    psm: int = 6,
+    lang: str = "eng",
+    whitelist: Optional[str] = None,
+    tsv: bool = False,
+) -> str:
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_path = tf.name
+    try:
+        cv2.imwrite(tmp_path, img)
+        cmd = [tesseract_bin, tmp_path, "stdout", "--psm", str(psm), "-l", lang]
+        if whitelist:
+            cmd.extend(["-c", f"tessedit_char_whitelist={whitelist}"])
+        if tsv:
+            cmd.append("tsv")
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        if res.returncode != 0:
+            return ""
+        return res.stdout.decode("utf-8", errors="ignore")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def _parse_header_from_text(raw_text: str) -> Dict[str, str]:
+    meta = {
+        "title": "Not Angka Score",
+        "subtitle": "",
+        "composer": "",
+        "lyricist": "",
+        "key": "1 = C",
+        "mode": "major",
+        "time_sig": "",
+        "tempo": "",
+    }
+    text = normalize_ocr_text(raw_text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    # Key signature: "1 = G", "Do = Es", "Dó = F", "6 = E"
+    m_key = re.search(
+        r"\b((?:1|6|D[oóò]|L[aáà])\s*=\s*[A-Ga-g](?:es|is|b|#)?(?:\s*(?:minor|mineur|mayor|major))?)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if m_key:
+        meta["key"] = re.sub(r"\s+", " ", m_key.group(1)).strip()
+        if any(w in meta["key"].lower() for w in ("minor", "mineur")) or re.match(r"^(6|l[aáà])\s*=", meta["key"], re.I):
+            meta["mode"] = "minor"
+
+    # Time signature: 4/4, 3/4, 2/4, 6/8 (leave empty if not explicitly found so caller can infer)
+    m_ts = re.search(r"\b([1-9][0-2]?\s*/\s*(?:2|4|8|16))\b", text)
+    if m_ts:
+        meta["time_sig"] = m_ts.group(1).replace(" ", "")
+
+    # Tempo: "= 80" or "BPM 80"
+    m_tempo = re.search(r"(?:=|BPM|MM)\s*(\d{2,3})\b", text, flags=re.IGNORECASE)
+    if m_tempo:
+        bpm = int(m_tempo.group(1))
+        if 30 <= bpm <= 240:
+            meta["tempo"] = str(bpm)
+
+    # Extract explicit composer / lyricist lines (Música, Composer, Lagu, Texto, Syair, Paroles)
+    title_cands: List[str] = []
+    for ln in lines:
+        if re.search(r"^(?:1|6|D[oóò]|L[aáà])\s*=", ln, re.IGNORECASE):
+            continue
+        if re.match(r"^\d+/\d+$", ln):
+            continue
+        if re.match(r"^(?:m[uú]sica|music|musique|composer|lagu|arr\.?)\s*[:：]", ln, re.IGNORECASE):
+            meta["composer"] = ln
+            continue
+        if re.match(r"^(?:texto|text|texte|paroles|syair|lyric(?:ist|s)?)\s*[:：]", ln, re.IGNORECASE):
+            meta["lyricist"] = ln
+            continue
+        if len(ln) >= 3:
+            title_cands.append(ln)
+
+    if title_cands:
+        meta["title"] = title_cands[0]
+        if len(title_cands) >= 2 and not re.search(r"\d/\d", title_cands[1]):
+            if meta["composer"]:
+                meta["subtitle"] = title_cands[1]
+            else:
+                meta["composer"] = title_cands[1]
+
+    return meta
+
+
+@dataclass
+class _GlyphHit:
+    x_center: int
+    x_left: int
+    x_right: int
+    y_top: int
+    y_bot: int
+    kind: str  # "note" | "rest" | "dot"
+    digit: int = 0
+    alt: int = 0
+    oct: int = 0
+
+
+def _detect_beam_intervals(
+    band_bin: np.ndarray,
+    digit_top_y: int,
+) -> List[Tuple[int, int, int]]:
+    """Detect horizontal beam segments above digits -> [(x1, x2, y_mid), ...]."""
+    bh, bw = band_bin.shape
+    search_h = max(4, min(bh, digit_top_y + 4))
+    top_zone = band_bin[0:search_h, :]
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(14, int(bw * 0.012)), 1))
+    horiz = cv2.morphologyEx(top_zone, cv2.MORPH_OPEN, h_kernel)
+    num_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(horiz)
+    beams: List[Tuple[int, int, int]] = []
+    for idx in range(1, num_labels):
+        x, y, cw, ch, _ = stats[idx]
+        if cw >= 12 and ch <= max(6, int(bh * 0.16)):
+            beams.append((int(x), int(x + cw), int(y + ch // 2)))
+    beams.sort(key=lambda b: (b[0], b[2]))
+    return beams
+
+
+def _classify_slash_overlay(glyph_bin: np.ndarray, digit: int = 0) -> int:
+    """Detect / (+1 sharp) or \\ (-1 flat) diagonal overlay inside a digit ROI."""
+    h, w = glyph_bin.shape
+    if h < 14 or w < 10:
+        return 0
+
+    # Check continuous diagonal stroke spanning >= 80% of the ROI across opposite corners
+    # Avoid false positives on digits with natural diagonals (2, 4, 7)
+    def _diag_coverage(pos: bool) -> float:
+        steps = max(h, w)
+        hits = 0
+        for t in range(steps):
+            frac = t / float(max(1, steps - 1))
+            yy = int(round((1.0 - frac) * (h - 1))) if pos else int(round(frac * (h - 1)))
+            xx = int(round(frac * (w - 1)))
+            y0, y1 = max(0, yy - 1), min(h, yy + 2)
+            x0, x1 = max(0, xx - 1), min(w, xx + 2)
+            if np.any(glyph_bin[y0:y1, x0:x1] > 0):
+                hits += 1
+        return hits / float(steps)
+
+    # Corner ink checks: a true slash protrudes into opposite outer corners
+    q = max(2, min(h, w) // 4)
+    tr = np.any(glyph_bin[0:q, w - q : w] > 0)
+    bl = np.any(glyph_bin[h - q : h, 0:q] > 0)
+    tl = np.any(glyph_bin[0:q, 0:q] > 0)
+    br = np.any(glyph_bin[h - q : h, w - q : w] > 0)
+
+    pos_cov = _diag_coverage(pos=True) if (tr and bl) else 0.0
+    neg_cov = _diag_coverage(pos=False) if (tl and br) else 0.0
+
+    # Sharp '/' is musically valid on 1, 2, 4, 5, 6; '2' and '4' naturally have '/' strokes so require >= 0.92
+    if digit in (1, 2, 4, 5, 6):
+        pos_thresh = 0.94 if digit in (2, 4) else 0.82
+        if pos_cov >= pos_thresh and pos_cov > neg_cov + 0.12:
+            return 1
+    # Flat '\' is musically valid on 2, 3, 5, 6, 7
+    if digit in (2, 3, 5, 6, 7):
+        neg_thresh = 0.90 if digit == 2 else 0.82
+        if neg_cov >= neg_thresh and neg_cov > pos_cov + 0.12:
+            return -1
+    return 0
+
+
+def _ocr_digits_batch(
+    tesseract_bin: Optional[str],
+    glyph_crops: List[np.ndarray],
+    rapid_ocr: Any = None,
+) -> List[Optional[int]]:
+    """Recognize Not Angka digit crops via lightweight RapidOCR (primary) or Tesseract TSV (fallback)."""
+    if not glyph_crops:
+        return []
+
+    # 1. RapidOCR recognition-only mode (tiny ONNX model, ~2ms/digit, very high accuracy)
+    if rapid_ocr is not None:
+        results: List[Optional[int]] = []
+        for crop in glyph_crops:
+            h, w = crop.shape[:2]
+            scale = max(2.0, 40.0 / float(max(1, h)))
+            resized = cv2.resize(
+                crop,
+                (max(8, int(round(w * scale))), max(8, int(round(h * scale)))),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            padded = cv2.copyMakeBorder(resized, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=255)
+            res = rapid_ocr(padded, use_det=False, use_cls=False, use_rec=True)
+            txt = ""
+            if res is not None and getattr(res, "txts", None):
+                txt = str(res.txts[0]).strip()
+            # Normalize common single-char confusions on digits 0..7
+            txt = txt.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1").replace("|", "1")
+            m = re.search(r"[0-7]", txt)
+            results.append(int(m.group(0)) if m else None)
+        return results
+
+    if not tesseract_bin:
+        return [None] * len(glyph_crops)
+
+    target_h = 48
+    row_h = 80
+    pad_x = 40
+    scaled_list: List[np.ndarray] = []
+    for crop in glyph_crops:
+        h, w = crop.shape[:2]
+        scale = float(target_h) / float(max(1, h))
+        nw = max(4, int(round(w * scale)))
+        scaled_list.append(cv2.resize(crop, (nw, target_h), interpolation=cv2.INTER_CUBIC))
+
+    max_w = max(im.shape[1] for im in scaled_list) + 2 * pad_x
+    canvas = np.full((len(scaled_list) * row_h + 20, max_w), 255, dtype=np.uint8)
+    y_slots: List[Tuple[int, int]] = []
+    cur_y = 10
+    for im in scaled_list:
+        ch, cw = im.shape
+        canvas[cur_y + 16:cur_y + 16 + ch, pad_x:pad_x + cw] = im
+        y_slots.append((cur_y, cur_y + row_h))
+        cur_y += row_h
+
+    tsv_out = _run_tesseract_image(
+        tesseract_bin, canvas, psm=6, lang="eng", whitelist="01234567", tsv=True
+    )
+    results = [None] * len(glyph_crops)
+    if not tsv_out:
+        return results
+
+    for row in tsv_out.splitlines()[1:]:
+        cols = row.split("\t")
+        if len(cols) < 12:
+            continue
+        txt = cols[11].strip()
+        if not txt:
+            continue
+        m = re.search(r"[0-7]", txt)
+        if not m:
+            continue
+        try:
+            top = int(cols[7])
+            height = int(cols[9])
+        except ValueError:
+            continue
+        cy = top + (height // 2)
+        for idx, (sy0, sy1) in enumerate(y_slots):
+            if sy0 <= cy < sy1 and results[idx] is None:
+                results[idx] = int(m.group(0))
+                break
+    return results
+
+
+def _extract_voice_row_measures(
+    crop_gray: np.ndarray,
+    crop_bin: np.ndarray,
+    vb: VoiceBand,
+    tesseract_bin: Optional[str],
+    rapid_ocr: Any = None,
+) -> Tuple[List[str], List[List[int]]]:
+    """Extract measures for a single voice band using barlines, beam lines, dots, and Tesseract."""
+    ys = max(0, vb.y_start - 12)
+    ye = min(crop_gray.shape[0], vb.y_end + 12)
+    band_gray = crop_gray[ys:ye, :]
+    band_bin = crop_bin[ys:ye, :]
+    bh, bw = band_bin.shape
+
+    bars = sorted(vb.barline_xs)
+    if len(bars) < 2:
+        bars = [0, bw - 1]
+
+    # Connected components inside band
+    num_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(band_bin)
+    # Estimate median digit height from components that are not barlines or tiny dots
+    cand_heights = [
+        int(stats[i][3])
+        for i in range(1, num_labels)
+        if stats[i][3] >= max(10, int(bh * 0.25)) and stats[i][2] <= max(40, int(bh * 1.1))
+        and not (stats[i][2] <= 5 and stats[i][3] >= int(bh * 0.55))
+    ]
+    med_digit_h = float(np.median(cand_heights)) if cand_heights else max(14.0, bh * 0.45)
+
+    # Identify baseline center Y of digits
+    digit_cy_list = [
+        float(centroids[i][1])
+        for i in range(1, num_labels)
+        if abs(stats[i][3] - med_digit_h) <= med_digit_h * 0.45 and stats[i][2] <= med_digit_h * 1.2
+    ]
+    mid_y = float(np.median(digit_cy_list)) if digit_cy_list else (bh / 2.0)
+
+    digit_top_est = max(0, int(mid_y - med_digit_h * 0.55))
+    beams = _detect_beam_intervals(band_bin, digit_top_est)
+
+    hits: List[_GlyphHit] = []
+    small_dots: List[Tuple[int, int, int, int]] = []  # (cx, cy, w, h)
+    # Candidate digit boxes to recognize in one batched Tesseract call
+    digit_cands: List[Tuple[int, int, int, int, int, int, int, int, int]] = []
+
+    for i in range(1, num_labels):
+        x, y, cw, ch, area = [int(v) for v in stats[i]]
+        cx = int(round(centroids[i][0]))
+        cy = int(round(centroids[i][1]))
+
+        # Skip known consensus barlines and adjacent twin strokes of double/repeat barlines (||, ||:)
+        if any(abs(cx - bx) <= 18 for bx in bars) and cw <= max(8, int(med_digit_h * 0.35)) and ch >= int(med_digit_h * 0.85):
+            continue
+        if x < (bars[0] - 4):
+            continue
+        # Skip horizontal beams
+        if cw >= int(med_digit_h * 1.3) and ch <= max(6, int(med_digit_h * 0.35)):
+            continue
+
+        # Tiny dot (either octave dot above/below digit OR prolongation dot on baseline)
+        # Reject clipped edge fragments (fermatas/slurs) and non-compact slivers
+        if cw <= max(9, int(med_digit_h * 0.40)) and ch <= max(9, int(med_digit_h * 0.40)) and area >= 6:
+            aspect = cw / float(max(1, ch))
+            fill_ratio = area / float(max(1, cw * ch))
+            if y > 1 and (y + ch) < (bh - 1) and 0.5 <= aspect <= 1.85 and fill_ratio >= 0.42:
+                small_dots.append((cx, cy, cw, ch))
+            continue
+
+        # Candidate digit 0..7 (collect left-to-right for batched OCR)
+        if ch >= int(med_digit_h * 0.55) and ch <= int(med_digit_h * 1.55) and cw <= int(med_digit_h * 1.35):
+            pad = 2
+            y0 = max(0, y - pad)
+            y1 = min(bh, y + ch + pad)
+            x0 = max(0, x - pad)
+            x1 = min(bw, x + cw + pad)
+            digit_cands.append((cx, x, y, cw, ch, x0, y0, x1, y1))
+
+    digit_cands.sort(key=lambda item: item[0])
+    crops = [band_gray[y0:y1, x0:x1] for (_cx, _x, _y, _cw, _ch, x0, y0, x1, y1) in digit_cands]
+    recognized = _ocr_digits_batch(tesseract_bin, crops, rapid_ocr=rapid_ocr)
+
+    for (cx, x, y, cw, ch, x0, y0, x1, y1), d_val in zip(digit_cands, recognized):
+        if d_val is None:
+            continue
+        if d_val == 0:
+            hits.append(_GlyphHit(cx, x, x + cw, y, y + ch, kind="rest"))
+        else:
+            alt = _classify_slash_overlay(band_bin[y0:y1, x0:x1], digit=d_val)
+            hits.append(_GlyphHit(cx, x, x + cw, y, y + ch, kind="note", digit=d_val, alt=alt))
+
+    # Filter out vertically stacked repeat-barline colons (':') sitting within 32px of a barline
+    repeat_dot_indices: set[int] = set()
+    for idx_a, (ax, ay, _aw, _ah) in enumerate(small_dots):
+        if not any(abs(ax - bx) <= 32 for bx in bars):
+            continue
+        for idx_b in range(idx_a + 1, len(small_dots)):
+            bx_d, by_d, _bw, _bh = small_dots[idx_b]
+            if abs(ax - bx_d) <= 4 and 4 <= abs(ay - by_d) <= max(20, int(med_digit_h * 0.75)):
+                repeat_dot_indices.add(idx_a)
+                repeat_dot_indices.add(idx_b)
+
+    # Classify small_dots as octave dots attached to nearest note OR standalone prolongation dots
+    max_oct_gap = max(14, int(med_digit_h * 0.65))
+    for idx_d, (dcx, dcy, _dw, _dh) in enumerate(small_dots):
+        if idx_d in repeat_dot_indices:
+            continue
+        attached = False
+        for h_item in hits:
+            if h_item.kind == "note" and (h_item.x_left - 5) <= dcx <= (h_item.x_right + 5):
+                if 1 < (h_item.y_top - dcy) <= max_oct_gap:
+                    h_item.oct = min(2, h_item.oct + 1)
+                    attached = True
+                    break
+                elif 1 < (dcy - h_item.y_bot) <= max_oct_gap:
+                    h_item.oct = max(-2, h_item.oct - 1)
+                    attached = True
+                    break
+        if not attached and -med_digit_h * 0.45 <= (dcy - mid_y) <= med_digit_h * 0.62:
+            hits.append(_GlyphHit(dcx, dcx - 2, dcx + 2, dcy - 2, dcy + 2, kind="dot"))
+
+    hits.sort(key=lambda item: item.x_center)
+
+    # Group hits into measures defined by barline X pairs
+    measure_strs: List[str] = []
+    measure_note_xs: List[List[int]] = []
+    for b_idx in range(len(bars) - 1):
+        bx0, bx1 = bars[b_idx], bars[b_idx + 1]
+        if (bx1 - bx0) < max(12, int(med_digit_h * 0.8)):
+            continue
+        m_hits = [ht for ht in hits if bx0 < ht.x_center < bx1]
+        if not m_hits:
+            measure_strs.append("")
+            measure_note_xs.append([])
+            continue
+        measure_note_xs.append([ht.x_center for ht in m_hits if ht.kind == "note"])
+
+        # Determine beam level per hit from detected horizontal beams overlapping x_center
+        parts: List[str] = []
+        cur_lvl = 0
+        for ht in m_hits:
+            beam_count = sum(1 for (x1, x2, _by) in beams if (x1 - 3) <= ht.x_center <= (x2 + 3))
+            lvl = min(2, beam_count)
+            if lvl != cur_lvl:
+                if cur_lvl == 2:
+                    parts.append("=")
+                elif cur_lvl == 1:
+                    parts.append("_")
+                if lvl == 1:
+                    parts.append("_")
+                elif lvl == 2:
+                    parts.append("=")
+                cur_lvl = lvl
+
+            if ht.kind == "dot":
+                parts.append(".")
+            elif ht.kind == "rest":
+                parts.append("0")
+            else:
+                sym = str(ht.digit)
+                if ht.alt > 0:
+                    sym += "/"
+                elif ht.alt < 0:
+                    sym += "\\"
+                if ht.oct > 0:
+                    sym += "'" * ht.oct
+                elif ht.oct < 0:
+                    sym += "," * (-ht.oct)
+                parts.append(sym)
+        if cur_lvl == 2:
+            parts.append("=")
+        elif cur_lvl == 1:
+            parts.append("_")
+        s_meas = " ".join(parts)
+        s_meas = re.sub(r"_\s+", "_", s_meas)
+        s_meas = re.sub(r"\s+_", "_", s_meas)
+        s_meas = re.sub(r"=\s+", "=", s_meas)
+        s_meas = re.sub(r"\s+=", "=", s_meas)
+        measure_strs.append(s_meas)
+
+    return measure_strs, measure_note_xs
+
+
+def _clean_lyric_token(tok: str) -> str:
+    """Fix common OCR digit-for-letter confusions inside lyric words (e.g. 'b1s' -> 'bis')."""
+    s = tok.strip()
+    if not s:
+        return ""
+    if re.search(r"[a-zà-ÿ]", s) and not re.match(r"^\d+[-.)]", s):
+        s = re.sub(r"(?<=[A-Za-zÀ-ÿ])1(?=[A-Za-zÀ-ÿ])", "i", s)
+        s = re.sub(r"(?<=[A-Za-zÀ-ÿ])0(?=[A-Za-zÀ-ÿ])", "o", s)
+    return s
+
+
+def _syllabify_romance_word(word: str) -> List[str]:
+    """Lightweight vowel-nucleus syllabifier for Latin/Portuguese/Indonesian choral words."""
+    m = re.match(r"^([^A-Za-zÀ-ÿ]*)([A-Za-zÀ-ÿ]+)([^A-Za-zÀ-ÿ]*)$", word)
+    if not m:
+        return [word]
+    lead, core, trail = m.groups()
+    if len(core) < 4:
+        return [word]
+    vowels = "aeiouyàáâãäéêëíîïóôõöúûüAEIOUYÀÁÂÃÄÉÊËÍÎÏÓÔÕÖÚÛÜ"
+    # Find vowel nuclei (treating common diphthongs like ai/ei/oi/au/eu/ou/ia/ie/io/ua/ue/ui as single nucleus)
+    diphthongs = {"ai", "ei", "oi", "au", "eu", "ou", "ui", "ae", "oe"}
+    nuclei: List[Tuple[int, int]] = []
+    i = 0
+    n = len(core)
+    while i < n:
+        if core[i] in vowels:
+            start = i
+            if i + 1 < n and core[i + 1] in vowels and core[i : i + 2].lower() in diphthongs:
+                i += 2
+            else:
+                i += 1
+            nuclei.append((start, i))
+        else:
+            i += 1
+    if len(nuclei) <= 1:
+        return [word]
+
+    cuts: List[int] = []
+    inseparable = {"br", "cr", "dr", "fr", "gr", "pr", "tr", "bl", "cl", "fl", "gl", "pl", "ch", "lh", "nh", "qu", "gu"}
+    for idx in range(len(nuclei) - 1):
+        c_start = nuclei[idx][1]
+        c_end = nuclei[idx + 1][0]
+        c_len = c_end - c_start
+        if c_len == 0:
+            cuts.append(c_start)
+        elif c_len == 1:
+            cuts.append(c_start)
+        elif c_len == 2:
+            pair = core[c_start:c_end].lower()
+            cuts.append(c_start if pair in inseparable else c_start + 1)
+        else:
+            pair = core[c_end - 2 : c_end].lower()
+            cuts.append(c_end - 2 if pair in inseparable else c_start + 1)
+
+    parts: List[str] = []
+    prev = 0
+    for cut in cuts:
+        parts.append(core[prev:cut])
+        prev = cut
+    parts.append(core[prev:])
+    parts[0] = lead + parts[0]
+    parts[-1] = parts[-1] + trail
+    return parts
+
+
+def _align_measure_lyrics_to_notes(
+    meas_words: List[Tuple[float, float, str]],
+    note_xs: List[int],
+) -> str:
+    """Align OCR lyric tokens in one measure to note X-coordinates, expanding unhyphenated words and melismas."""
+    # Expand each OCR token into (cx, text) units while normalizing dashes & OCR quirks
+    raw_units: List[Tuple[float, float, str, bool]] = []  # (x_left, x_right, text, was_hyphenated)
+    for xl, xr, txt in meas_words:
+        cleaned = _clean_lyric_token(txt)
+        cleaned = cleaned.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+        if not cleaned or cleaned in ("-", "--"):
+            continue
+        raw_units.append((xl, xr, cleaned, "-" in cleaned))
+
+    if not raw_units:
+        return ""
+
+    # Split hyphenated words into syllable units distributed across their bounding box
+    syl_units: List[Tuple[float, str]] = []  # (cx, formatted_text)
+    pending_words: List[Tuple[float, float, str, List[str]]] = []
+    for xl, xr, txt, is_hyph in raw_units:
+        if is_hyph and txt != "-":
+            parts = [p for p in txt.split("-") if p]
+            if len(parts) >= 2:
+                total_c = max(1, sum(len(p) for p in parts))
+                span = max(1.0, xr - xl)
+                acc = 0
+                for idx, p in enumerate(parts):
+                    cx = xl + ((acc + len(p) / 2.0) / float(total_c)) * span
+                    acc += len(p)
+                    syl_units.append((cx, p + ("-" if idx < len(parts) - 1 else "")))
+                continue
+            elif len(parts) == 1:
+                syl_units.append(((xl + xr) / 2.0, parts[0]))
+                continue
+        # Candidate for fallback syllabification if measure has more notes than syllables
+        pending_words.append((xl, xr, txt, _syllabify_romance_word(txt)))
+        syl_units.append(((xl + xr) / 2.0, txt))
+
+    n_notes = len(note_xs)
+    # Fallback syllabification: when unhyphenated words appear over more notes (e.g. "Dona nobis" over 4 notes)
+    if n_notes > len(syl_units) and any(len(pw[3]) > 1 for pw in pending_words):
+        expanded: List[Tuple[float, str]] = []
+        spare = n_notes - len(syl_units)
+        pw_map = {((xl + xr) / 2.0, txt): (xl, xr, parts) for xl, xr, txt, parts in pending_words}
+        for cx, txt in syl_units:
+            info = pw_map.get((cx, txt))
+            if info is not None and len(info[2]) > 1 and (len(info[2]) - 1) <= spare:
+                xl, xr, parts = info
+                total_c = max(1, sum(len(p) for p in parts))
+                span = max(1.0, xr - xl)
+                acc = 0
+                for idx, p in enumerate(parts):
+                    scx = xl + ((acc + len(p) / 2.0) / float(total_c)) * span
+                    acc += len(p)
+                    expanded.append((scx, p + ("-" if idx < len(parts) - 1 else "")))
+                spare -= (len(parts) - 1)
+            else:
+                expanded.append((cx, txt))
+        syl_units = expanded
+
+    k = len(syl_units)
+    if k == 0:
+        return ""
+
+    # If fewer syllables than notes in a multi-note measure, align each syllable to its nearest monotonic note X
+    # and insert '~' melisma skips on skipped notes before the last assigned syllable.
+    if n_notes >= 2 and 0 < k < n_notes:
+        inf = 1e12
+        dp = [[inf] * n_notes for _ in range(k)]
+        parent = [[-1] * n_notes for _ in range(k)]
+        for j in range(n_notes):
+            dp[0][j] = abs(syl_units[0][0] - float(note_xs[j]))
+        for i in range(1, k):
+            best_prev = inf
+            best_pidx = -1
+            for j in range(i, n_notes):
+                if dp[i - 1][j - 1] < best_prev:
+                    best_prev = dp[i - 1][j - 1]
+                    best_pidx = j - 1
+                dp[i][j] = best_prev + abs(syl_units[i][0] - float(note_xs[j]))
+                parent[i][j] = best_pidx
+
+        last_j = min(range(k - 1, n_notes), key=lambda j: dp[k - 1][j])
+        assigned_js = [0] * k
+        cur_j = last_j
+        for i in range(k - 1, -1, -1):
+            assigned_js[i] = cur_j
+            cur_j = parent[i][cur_j]
+
+        # Only insert '~' if there is an actual interior/leading gap
+        if assigned_js[-1] > k - 1:
+            slot_map = {assigned_js[i]: syl_units[i][1] for i in range(k)}
+            out_tokens: List[str] = []
+            for j in range(assigned_js[-1] + 1):
+                if j in slot_map:
+                    out_tokens.append(slot_map[j])
+                else:
+                    out_tokens.append("~")
+            return " ".join(out_tokens)
+
+    # Re-join hyphenated pairs cleanly ("Do-", "na" -> "Do-na")
+    out_str = " ".join(t for _cx, t in syl_units)
+    out_str = re.sub(r"-\s+", "-", out_str)
+    return out_str
+
+
+def _extract_lyric_row_measures(
+    crop_gray: np.ndarray,
+    lyric_band: Tuple[int, int],
+    ref_bars: List[int],
+    tesseract_bin: Optional[str],
+    lang: str,
+    rapid_ocr: Any = None,
+    ref_note_xs: Optional[List[List[int]]] = None,
+) -> List[str]:
+    """Extract a lyric line with RapidOCR (primary) or Tesseract TSV (fallback) aligned to barlines and notes."""
+    ys, ye = lyric_band
+    if (ye - ys) < 12:
+        return []
+    pad = 6
+    y0 = max(0, ys - pad)
+    y1 = min(crop_gray.shape[0], ye + pad)
+    row_img = crop_gray[y0:y1, :]
+    rh, rw = row_img.shape[:2]
+    if rh < 8 or rw < 16:
+        return []
+    scale = 2.0 if rw <= 1800 else 1.0
+    if scale != 1.0:
+        upscaled = cv2.resize(row_img, (int(round(rw * scale)), int(round(rh * scale))), interpolation=cv2.INTER_CUBIC)
+    else:
+        upscaled = row_img
+    # Ensure minimum height for RapidOCR detector resize_image_within_bounds
+    if upscaled.shape[0] < 48:
+        vpad = (48 - upscaled.shape[0]) // 2 + 4
+        upscaled = cv2.copyMakeBorder(upscaled, vpad, vpad, 0, 0, cv2.BORDER_CONSTANT, value=255)
+
+    words: List[Tuple[float, float, str]] = []  # (x_left, x_right, token)
+    det_spans: List[Tuple[float, float]] = []
+    if rapid_ocr is not None:
+        try:
+            res = rapid_ocr(upscaled, use_det=True, use_cls=False, use_rec=True)
+        except Exception:
+            res = None
+        boxes = getattr(res, "boxes", None)
+        txts = getattr(res, "txts", None)
+        if boxes is not None and txts is not None:
+            for box, txt in zip(boxes, txts):
+                s_txt = str(txt).strip()
+                if not s_txt:
+                    continue
+                xs = [float(pt[0]) for pt in box]
+                x_left = min(xs) / scale
+                x_right = max(xs) / scale
+                det_spans.append((x_left, x_right))
+                sub_tokens = s_txt.split()
+                if len(sub_tokens) <= 1:
+                    words.append((x_left, x_right, s_txt))
+                else:
+                    # Proportionally distribute multi-word spans across the box width
+                    total_chars = max(1, sum(len(t) for t in sub_tokens))
+                    span_w = max(1.0, x_right - x_left)
+                    acc = 0
+                    for tok in sub_tokens:
+                        t_l = x_left + (acc / float(total_chars)) * span_w
+                        acc += len(tok)
+                        t_r = x_left + (acc / float(total_chars)) * span_w
+                        words.append((t_l, t_r, tok))
+
+        # Recover isolated 1-2 character syllables (e.g. 'A', 'i', 'e', 'o') skipped by RapidOCR detector
+        min_x_bound = ref_bars[0] if ref_bars else 0
+        max_x_bound = ref_bars[-1] if len(ref_bars) >= 2 else rw
+        _, row_bin = cv2.threshold(row_img, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        nl, _lbl, stats, _cents = cv2.connectedComponentsWithStats(row_bin)
+        missed_boxes: List[Tuple[int, int, int, int]] = []
+        for idx in range(1, nl):
+            bx, by, bw, bh, area = [int(v) for v in stats[idx]]
+            if area < 12 or bh < max(10, int(rh * 0.25)) or bh > int(rh * 0.92) or bw > 42:
+                continue
+            # Skip horizontal dashes/hyphens
+            if bw > bh * 1.8 and bh <= 8:
+                continue
+            cx = bx + bw / 2.0
+            if cx < min_x_bound or cx > max_x_bound:
+                continue
+            if any((sl - 5.0) <= cx <= (sr + 5.0) for sl, sr in det_spans):
+                continue
+            missed_boxes.append((bx, by, bx + bw, by + bh))
+
+        # Merge horizontally close missed glyphs (e.g. 'i' + dot, or 2-letter syllable)
+        missed_boxes.sort(key=lambda b: b[0])
+        merged_missed: List[List[int]] = []
+        for x0m, y0m, x1m, y1m in missed_boxes:
+            if merged_missed and (x0m - merged_missed[-1][2]) <= 10:
+                merged_missed[-1][1] = min(merged_missed[-1][1], y0m)
+                merged_missed[-1][2] = max(merged_missed[-1][2], x1m)
+                merged_missed[-1][3] = max(merged_missed[-1][3], y1m)
+            else:
+                merged_missed.append([x0m, y0m, x1m, y1m])
+
+        for x0m, y0m, x1m, y1m in merged_missed:
+            if (x1m - x0m) > 55:
+                continue
+            c_img = row_img[max(0, y0m - 4) : min(rh, y1m + 4), max(0, x0m - 4) : min(rw, x1m + 4)]
+            ch, cw = c_img.shape[:2]
+            if ch < 8 or cw < 3:
+                continue
+            sc = max(2.0, 40.0 / float(ch))
+            res_im = cv2.resize(c_img, (max(8, int(round(cw * sc))), max(8, int(round(ch * sc)))), interpolation=cv2.INTER_CUBIC)
+            pad_im = cv2.copyMakeBorder(res_im, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=255)
+            try:
+                r_single = rapid_ocr(pad_im, use_det=False, use_cls=False, use_rec=True)
+            except Exception:
+                r_single = None
+            if r_single is not None and getattr(r_single, "txts", None):
+                s_val = str(r_single.txts[0]).strip()
+                # Normalize isolated '|' or '1' in a lyric band to 'i' only when lowercase height
+                if s_val in ("|", "l") and (y1m - y0m) <= rh * 0.55:
+                    s_val = "i"
+                if re.match(r"^[A-Za-zÀ-ÿ]{1,4}[.,;:!?]?$", s_val):
+                    words.append((float(x0m), float(x1m), s_val))
+
+        words.sort(key=lambda item: (item[0] + item[1]) / 2.0)
+    elif tesseract_bin:
+        tsv_out = _run_tesseract_image(tesseract_bin, upscaled, psm=7, lang=lang, tsv=True)
+        for row in tsv_out.splitlines()[1:]:
+            cols = row.split("\t")
+            if len(cols) < 12:
+                continue
+            txt = cols[11].strip()
+            if not txt:
+                continue
+            try:
+                left = int(cols[6]) / 2.0
+                width = int(cols[8]) / 2.0
+            except ValueError:
+                continue
+            words.append((left, left + width, txt))
+
+    if not words:
+        return []
+    if len(ref_bars) < 2:
+        return [" ".join(w for _xl, _xr, w in words)]
+
+    chunks: List[str] = []
+    meas_idx = 0
+    for b_idx in range(len(ref_bars) - 1):
+        bx0, bx1 = ref_bars[b_idx], ref_bars[b_idx + 1]
+        if (bx1 - bx0) < 12:
+            continue
+        in_meas = [(xl, xr, w) for xl, xr, w in words if bx0 <= ((xl + xr) / 2.0) < bx1]
+        n_xs = ref_note_xs[meas_idx] if (ref_note_xs and meas_idx < len(ref_note_xs)) else []
+        chunks.append(_align_measure_lyrics_to_notes(in_meas, n_xs))
+        meas_idx += 1
+    return chunks
+
+
+def scan_with_opencv(
+    page_layouts: List[PageLayout],
+    status_cb: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Run deterministic offline OpenCV + RapidOCR (or Tesseract fallback) across segmented pages."""
+    if not page_layouts:
+        raise ValueError("No pages to analyze.")
+
+    rapid_ocr = _get_rapidocr()
+    tess_bin = find_tesseract()
+    if rapid_ocr is None and not tess_bin:
+        raise RuntimeError(
+            "Neither RapidOCR (pip install rapidocr onnxruntime) nor Tesseract OCR was found."
+        )
+    lang = _detect_tesseract_langs(tess_bin) if tess_bin else "eng"
+    ocr_label = "RapidOCR" if rapid_ocr is not None else "Tesseract"
+
+    meta = {
+        "title": "Not Angka Score",
+        "subtitle": "",
+        "composer": "",
+        "lyricist": "",
+        "key": "1 = C",
+        "mode": "major",
+        "time_sig": "",
+        "tempo": "",
+    }
+    first_page = page_layouts[0]
+    if first_page.header_crop is not None and first_page.header_crop.size > 0:
+        if status_cb:
+            status_cb(f"Reading score header with {ocr_label}...")
+        if rapid_ocr is not None:
+            res_hdr = rapid_ocr(first_page.header_crop, use_det=True, use_cls=False, use_rec=True)
+            txts = getattr(res_hdr, "txts", None) or []
+            hdr_txt = "\n".join(str(t) for t in txts)
+        else:
+            hdr_txt = _run_tesseract_image(tess_bin or "", first_page.header_crop, psm=6, lang=lang)
+        meta = _parse_header_from_text(hdr_txt)
+
+    out_lines: List[str] = [
+        f"Title: {meta['title']}",
+        f"Subtitle: {meta['subtitle']}" if meta.get("subtitle") else "Subtitle:",
+        f"Composer: {meta['composer']}" if meta["composer"] else "Composer:",
+        f"Lyricist: {meta['lyricist']}" if meta.get("lyricist") else "Lyricist:",
+        f"Key: {meta['key']}",
+        f"Mode: {meta['mode']}",
+        f"Time: {meta['time_sig'] or '4/4'}",
+    ]
+    time_line_idx = 6
+    if meta["tempo"]:
+        out_lines.append(f"Tempo: {meta['tempo']}")
+    out_lines.append("")
+
+    total_systems = sum(len(p.systems) for p in page_layouts)
+    sys_counter = 0
+    inferred_beat_counts: List[float] = []
+    system_blocks: List[Tuple[List[str], List[float]]] = []
+    for page in page_layouts:
+        for crop in page.systems:
+            sys_counter += 1
+            if status_cb:
+                status_cb(f"Analyzing system {sys_counter}/{max(1, total_systems)} with OpenCV + {ocr_label}...")
+            _, crop_bin = cv2.threshold(crop.image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+
+            sys_lines: List[str] = [f"[System {sys_counter}]"]
+            sys_beats: List[float] = []
+            ref_bars: List[int] = []
+            note_xs_by_voice: Dict[str, List[List[int]]] = {}
+            for vb in crop.voice_bands:
+                if len(vb.barline_xs) > len(ref_bars):
+                    ref_bars = vb.barline_xs
+                meas_strs, meas_note_xs = _extract_voice_row_measures(
+                    crop.image, crop_bin, vb, tess_bin, rapid_ocr=rapid_ocr
+                )
+                note_xs_by_voice[vb.label] = meas_note_xs
+                if meas_strs:
+                    sys_lines.append(f"{vb.label}: | " + " | ".join(meas_strs) + " |")
+                    for ms in meas_strs:
+                        toks = re.findall(r"_[^_]+_|=[^=]+=|[0-7\.][^\s_=]*", ms)
+                        beats = 0.0
+                        for tk in toks:
+                            if tk.startswith("_") and tk.endswith("_"):
+                                beats += 0.5 * len(tk[1:-1].split())
+                            elif tk.startswith("=") and tk.endswith("="):
+                                beats += 0.25 * len(tk[1:-1].split())
+                            else:
+                                beats += 1.0
+                        if beats >= 1.5:
+                            inferred_beat_counts.append(beats)
+                            sys_beats.append(beats)
+
+            # Map valid lyric bands (text height 16..55px) to the nearest voice band above each lyric row.
+            # Supports both single shared lyric rows and staggered multi-voice lyric rows (e.g. S/A vs T/B).
+            valid_lbs = [(ys, ye) for (ys, ye) in crop.lyric_bands if 16 <= (ye - ys) <= 55]
+            if valid_lbs and crop.voice_bands:
+                owner_groups: List[Tuple[VoiceBand, List[Tuple[int, int]]]] = []
+                owner_idx_by_label: Dict[str, int] = {}
+                for lb in valid_lbs:
+                    above = [vb for vb in crop.voice_bands if vb.y_end <= lb[0] + 6]
+                    if not above:
+                        continue
+                    owner = max(above, key=lambda v: v.y_end)
+                    if owner.label not in owner_idx_by_label:
+                        owner_idx_by_label[owner.label] = len(owner_groups)
+                        owner_groups.append((owner, [lb]))
+                    else:
+                        owner_groups[owner_idx_by_label[owner.label]][1].append(lb)
+
+                vb_labels = {vb.label for vb in crop.voice_bands}
+                for g_idx, (owner, lbs) in enumerate(owner_groups):
+                    # First/only owner emits shared L: (Staff 1); lower owners emit voice-specific tags (e.g. LT:)
+                    if len(owner_groups) == 1 or g_idx == 0:
+                        base_tag = "L"
+                    elif len(owner_groups) == 2 and owner.label in ("T", "B") and "T" in vb_labels:
+                        base_tag = "LT"
+                    else:
+                        base_tag = f"L{owner.label}"
+
+                    # Pick the reference voice note-X list matching the target staff/voice
+                    if base_tag == "L":
+                        ref_v_label = "S" if "S" in note_xs_by_voice else owner.label
+                    elif base_tag == "LT":
+                        ref_v_label = "T" if "T" in note_xs_by_voice else owner.label
+                    else:
+                        ref_v_label = owner.label
+                    ref_nxs = note_xs_by_voice.get(ref_v_label)
+
+                    verse_num = 1
+                    for lb in lbs:
+                        l_chunks = _extract_lyric_row_measures(
+                            crop.image, lb, ref_bars, tess_bin, lang, rapid_ocr=rapid_ocr, ref_note_xs=ref_nxs
+                        )
+                        non_empty = [c.strip() for c in l_chunks if c.strip()]
+                        # Skip volta ending markers (e.g. "I", "II") sitting between systems
+                        if not non_empty or all(re.fullmatch(r"[IVX12]+\.?", t) for t in non_empty):
+                            continue
+                        tag = base_tag if verse_num == 1 else f"{base_tag}{verse_num}"
+                        sys_lines.append(f"{tag}: | " + " | ".join(l_chunks) + " |")
+                        verse_num += 1
+            elif valid_lbs:
+                l_chunks = _extract_lyric_row_measures(
+                    crop.image, valid_lbs[-1], ref_bars, tess_bin, lang, rapid_ocr=rapid_ocr
+                )
+                if any(c.strip() for c in l_chunks):
+                    sys_lines.append("L: | " + " | ".join(l_chunks) + " |")
+            sys_lines.append("")
+            system_blocks.append((sys_lines, sys_beats))
+
+    # Determine initial time signature (prefer explicit header, else system 1 predominant beats)
+    initial_ts = meta["time_sig"]
+    if not initial_ts and system_blocks:
+        first_beats = [int(round(b)) for b in system_blocks[0][1] if 2 <= round(b) <= 6]
+        pool = first_beats or [int(round(b)) for b in inferred_beat_counts if 2 <= round(b) <= 6]
+        if pool:
+            best_b = max(set(pool), key=pool.count)
+            if best_b in (2, 3, 4, 6):
+                initial_ts = "6/8" if best_b == 6 else f"{best_b}/4"
+    initial_ts = initial_ts or "4/4"
+    out_lines[time_line_idx] = f"Time: {initial_ts}"
+
+    # Emit systems, inserting inline Time: changes when a system clearly shifts meter (e.g. 3/4 -> 2/4)
+    cur_ts = initial_ts
+    for s_idx, (sys_lines, sys_beats) in enumerate(system_blocks):
+        if s_idx > 0 and len(sys_beats) >= 4:
+            rounded_s = [int(round(b)) for b in sys_beats if 2 <= round(b) <= 6]
+            if rounded_s:
+                dom_b = max(set(rounded_s), key=rounded_s.count)
+                dom_ratio = rounded_s.count(dom_b) / float(len(rounded_s))
+                cand_ts = "6/8" if dom_b == 6 else f"{dom_b}/4"
+                if dom_b in (2, 3, 4, 6) and dom_ratio >= 0.65 and cand_ts != cur_ts:
+                    sys_lines.insert(1, f"Time: {cand_ts}")
+                    cur_ts = cand_ts
+        out_lines.extend(sys_lines)
+
+    # Extract bottom printed stanzas (verses 2, 3, 4...) from footer_crop when present
+    if rapid_ocr is not None:
+        title_norm = re.sub(r"\W+", "", meta["title"].lower())
+        for page in page_layouts:
+            fc = getattr(page, "footer_crop", None)
+            if fc is None or fc.size == 0 or fc.shape[0] < 40:
+                continue
+            try:
+                res_ft = rapid_ocr(fc, use_det=True, use_cls=False, use_rec=True)
+            except Exception:
+                res_ft = None
+            boxes = getattr(res_ft, "boxes", None)
+            txts = getattr(res_ft, "txts", None)
+            if boxes is None or txts is None:
+                continue
+            fw = fc.shape[1]
+            items: List[Tuple[float, float, str]] = []
+            for box, txt in zip(boxes, txts):
+                s_txt = str(txt).strip()
+                if not s_txt or len(s_txt) < 3:
+                    continue
+                low = s_txt.lower()
+                if "copyright" in low or "©" in s_txt:
+                    continue
+                low_norm = re.sub(r"\W+", "", low)
+                if title_norm and (low_norm == title_norm or low_norm.startswith(title_norm)):
+                    continue
+                x_min = min(float(pt[0]) for pt in box)
+                y_mid = sum(float(pt[1]) for pt in box) / 4.0
+                items.append((x_min, y_mid, s_txt))
+            if not items:
+                continue
+            # Split into left/right columns if text spans both halves (common 2-column verse layout)
+            left_col = sorted([it for it in items if it[0] < fw * 0.45], key=lambda t: t[1])
+            right_col = sorted([it for it in items if it[0] >= fw * 0.45], key=lambda t: t[1])
+            ordered = left_col + right_col
+            for _x, _y, txt_line in ordered:
+                out_lines.append(f"VerseText: {txt_line}")
+
+    return "\n".join(out_lines)

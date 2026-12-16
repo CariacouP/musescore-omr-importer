@@ -339,7 +339,7 @@ MuseScore {
                 id: engineCombo
                 Layout.columnSpan: 2
                 Layout.preferredWidth: 180
-                model: ["homr", "oemer", "audiveris"]
+                model: ["homr", "oemer", "audiveris", "not_angka"]
                 enabled: !isRunning
             }
         }

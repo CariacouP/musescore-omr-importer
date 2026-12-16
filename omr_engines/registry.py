@@ -5,12 +5,14 @@ from __future__ import annotations
 from omr_engines.audiveris_engine import AudiverisEngine
 from omr_engines.base import OmrEngine, OmrEngineError
 from omr_engines.homr_engine import HomrEngine
+from omr_engines.not_angka_engine import NotAngkaEngine
 from omr_engines.oemer_engine import OemerEngine
 
 _ENGINES: dict[str, type[OmrEngine]] = {
     "homr": HomrEngine,
     "oemer": OemerEngine,
     "audiveris": AudiverisEngine,
+    "not_angka": NotAngkaEngine,
 }
 
 
