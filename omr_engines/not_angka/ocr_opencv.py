@@ -811,6 +811,148 @@ def _extract_lyric_row_measures(
     return chunks
 
 
+def _prepare_system_voices_and_bars(
+    crop_gray: np.ndarray,
+    crop_bin: np.ndarray,
+    voice_bands: List[VoiceBand],
+    rapid_ocr: Any = None,
+) -> List[int]:
+    """Infer voice labels (S/A/T/B) from left margin, prepend opening barline if missing, and harmonize bars."""
+    if not voice_bands:
+        return []
+    h, w = crop_gray.shape[:2]
+    ref_bars = sorted(max((vb.barline_xs for vb in voice_bands), key=len, default=[]))
+
+    # 1. Read left-margin voice labels (e.g. "S/A :", "T :", "B :") via connected-component crop + rec-only OCR
+    margin_limit = min(int(w * 0.115), ref_bars[0] - 8) if ref_bars else int(w * 0.115)
+    detected_labels: List[Optional[str]] = [None] * len(voice_bands)
+    max_label_x = 0
+
+    if rapid_ocr is not None and margin_limit >= 24:
+        for idx, vb in enumerate(voice_bands):
+            y0 = max(0, vb.y_start - 6)
+            y1 = min(h, vb.y_end + 6)
+            sub_bin = crop_bin[y0:y1, 0:margin_limit]
+            nl, _l, stats, _c = cv2.connectedComponentsWithStats(sub_bin)
+            # Collect letter-sized components (not ':' dots) in the left margin
+            glyphs = sorted(
+                [
+                    (int(stats[k][0]), int(stats[k][1]), int(stats[k][0] + stats[k][2]), int(stats[k][1] + stats[k][3]))
+                    for k in range(1, nl)
+                    if int(stats[k][3]) >= 12 and int(stats[k][2]) >= 4 and int(stats[k][2]) <= 50
+                ],
+                key=lambda b: b[0],
+            )
+            if not glyphs:
+                continue
+            # Keep only the first contiguous label cluster (e.g. "S/A" or "T" or "B", gap <= 18px)
+            cluster = [glyphs[0]]
+            for g in glyphs[1:]:
+                if g[0] - cluster[-1][2] <= 18:
+                    cluster.append(g)
+                else:
+                    break
+            gx0 = max(0, min(g[0] for g in cluster) - 4)
+            gy0 = max(0, min(g[1] for g in cluster) - 4)
+            gx1 = min(margin_limit, max(g[2] for g in cluster) + 4)
+            gy1 = min(y1 - y0, max(g[3] for g in cluster) + 4)
+            label_crop = crop_gray[y0 + gy0 : y0 + gy1, gx0:gx1]
+            lh, lw = label_crop.shape[:2]
+            if lh < 8 or lw < 4:
+                continue
+            sc = max(2.0, 44.0 / float(lh))
+            up = cv2.resize(label_crop, (max(8, int(round(lw * sc))), max(8, int(round(lh * sc)))), interpolation=cv2.INTER_CUBIC)
+            pad_im = cv2.copyMakeBorder(up, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=255)
+            try:
+                res = rapid_ocr(pad_im, use_det=False, use_cls=False, use_rec=True)
+            except Exception:
+                res = None
+            txts = getattr(res, "txts", None)
+            if not txts:
+                continue
+            raw = re.sub(r"[\s:.\-]+", "", str(txts[0]).upper())
+            lbl: Optional[str] = None
+            if raw in ("S", "S/A", "SA", "S1", "S2", "5/A"):
+                lbl = "S"
+            elif raw == "A":
+                lbl = "A"
+            elif raw in ("T", "T/B", "TB"):
+                lbl = "T"
+            elif raw in ("B", "8"):
+                lbl = "B"
+            if lbl is not None:
+                detected_labels[idx] = lbl
+                if gx1 > max_label_x:
+                    max_label_x = gx1
+
+        # Check for trailing ':' right after the label (e.g. "S/A : 3 5", "T : 0 0")
+        if max_label_x > 0:
+            colon_x_end = min(int(w * 0.13), max_label_x + 70)
+            for vb in voice_bands:
+                y0 = max(0, vb.y_start - 4)
+                y1 = min(h, vb.y_end + 4)
+                sub = crop_bin[y0:y1, max_label_x:colon_x_end]
+                nl, _l, stats, _c = cv2.connectedComponentsWithStats(sub)
+                # Find vertical colon pair (2 small dots with same X)
+                dots = [
+                    (int(stats[k][0]), int(stats[k][1]), int(stats[k][2]), int(stats[k][3]))
+                    for k in range(1, nl)
+                    if int(stats[k][2]) <= 10 and int(stats[k][3]) <= 10 and int(stats[k][4]) >= 4
+                ]
+                for i_a, (ax, ay, aw, _ah) in enumerate(dots):
+                    for bx_d, by_d, _bw, _bh in dots[i_a + 1 :]:
+                        if abs(ax - bx_d) <= 4 and 4 <= abs(ay - by_d) <= 22:
+                            cand_r = max_label_x + ax + aw
+                            if cand_r > max_label_x:
+                                max_label_x = cand_r
+
+        # Apply detected labels if at least 2 distinct valid labels were read in S < A < T < B order
+        order = {"S": 0, "A": 1, "T": 2, "B": 3}
+        found_pairs = [(i, lbl) for i, lbl in enumerate(detected_labels) if lbl is not None]
+        if len(found_pairs) >= 2:
+            vals = [order[lbl] for _i, lbl in found_pairs]
+            if vals == sorted(vals) and len(set(vals)) == len(vals):
+                # Fill any single undetected slot cleanly if possible
+                used = {lbl for _i, lbl in found_pairs}
+                for i, lbl in enumerate(detected_labels):
+                    if lbl is not None:
+                        voice_bands[i].label = lbl
+                    elif voice_bands[i].label in used:
+                        for cand in ("S", "A", "T", "B"):
+                            if cand not in used:
+                                voice_bands[i].label = cand
+                                used.add(cand)
+                                break
+
+    # 2. Prepend synthetic opening barline when Measure 1 has no leading '|'
+    x_open = (max_label_x + 8) if max_label_x > 0 else 0
+    if ref_bars and (ref_bars[0] - x_open) >= max(120, int(w * 0.08)):
+        has_pre_notes = False
+        for vb in voice_bands:
+            y0 = max(0, vb.y_start - 6)
+            y1 = min(h, vb.y_end + 6)
+            pre_strip = crop_bin[y0:y1, x_open + 6 : max(x_open + 7, ref_bars[0] - 6)]
+            if pre_strip.size == 0:
+                continue
+            nl, _l, stats, _c = cv2.connectedComponentsWithStats(pre_strip)
+            if any(12 <= int(stats[k][3]) <= 60 and 4 <= int(stats[k][2]) <= 45 for k in range(1, nl)):
+                has_pre_notes = True
+                break
+        if has_pre_notes:
+            ref_bars = [x_open] + ref_bars
+
+    # 3. Harmonize voice barlines so every voice in the system emits the same measure grid
+    if ref_bars:
+        for vb in voice_bands:
+            vb_bars = sorted(vb.barline_xs)
+            if not vb_bars or len(vb_bars) < len(ref_bars):
+                vb.barline_xs = list(ref_bars)
+            elif ref_bars[0] == x_open and vb_bars[0] > x_open + 80:
+                vb.barline_xs = [x_open] + vb_bars
+
+    return ref_bars
+
+
 def scan_with_opencv(
     page_layouts: List[PageLayout],
     status_cb: Optional[Callable[[str], None]] = None,
@@ -877,11 +1019,9 @@ def scan_with_opencv(
 
             sys_lines: List[str] = [f"[System {sys_counter}]"]
             sys_beats: List[float] = []
-            ref_bars: List[int] = []
+            ref_bars = _prepare_system_voices_and_bars(crop.image, crop_bin, crop.voice_bands, rapid_ocr=rapid_ocr)
             note_xs_by_voice: Dict[str, List[List[int]]] = {}
             for vb in crop.voice_bands:
-                if len(vb.barline_xs) > len(ref_bars):
-                    ref_bars = vb.barline_xs
                 meas_strs, meas_note_xs = _extract_voice_row_measures(
                     crop.image, crop_bin, vb, tess_bin, rapid_ocr=rapid_ocr
                 )

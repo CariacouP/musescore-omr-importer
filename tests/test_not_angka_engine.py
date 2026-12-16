@@ -80,7 +80,7 @@ def test_not_angka_strips_page_border_frame() -> None:
     # Small digit stroke inside page
     cv2.rectangle(img, (200, 300), (215, 330), 255, thickness=-1)
 
-    clean, _mask = _strip_borders_and_graphics(img)
+    clean, _mask, _dividers = _strip_borders_and_graphics(img)
     assert int(np.count_nonzero(clean[200:800, 15:28])) == 0
     assert int(np.count_nonzero(clean[300:330, 200:215])) > 0
 

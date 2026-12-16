@@ -176,8 +176,8 @@ def _deskew_image(gray: np.ndarray) -> np.ndarray:
     )
 
 
-def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Remove page border frame lines and large graphic illustrations from binary ink mask."""
+def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.ndarray, List[int]]:
+    """Remove page border frame lines and large graphic illustrations; return interior horizontal divider Ys."""
     h, w = binary_inv.shape[:2]
     clean = binary_inv.copy()
     mask = np.zeros_like(binary_inv)
@@ -189,6 +189,16 @@ def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.
 
     h_len = max(40, int(w * 0.45))
     h_lines = cv2.morphologyEx(clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_len, 1)))
+    # Record interior full-width horizontal divider line Ys (used as hard system-break boundaries)
+    h_divider_ys: List[int] = []
+    n_hl, _lbl_h, stats_h, cents_h = cv2.connectedComponentsWithStats(h_lines)
+    for idx in range(1, n_hl):
+        hy = int(round(cents_h[idx][1]))
+        hw = int(stats_h[idx][2])
+        if hw >= int(w * 0.50) and int(h * 0.08) <= hy <= int(h * 0.92):
+            h_divider_ys.append(hy)
+    h_divider_ys.sort()
+
     h_lines = cv2.dilate(h_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 11)))
 
     mask[v_lines > 0] = 255
@@ -206,7 +216,7 @@ def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.
             mask[y : y + ch, x : x + cw] = 255
             clean[y : y + ch, x : x + cw] = 0
 
-    return clean, mask
+    return clean, mask, h_divider_ys
 
 
 def _is_text_like_band(band_bin: np.ndarray) -> bool:
@@ -417,6 +427,14 @@ def _suppress_watermark_and_decorative_border(gray_img: np.ndarray, ink_cutoff: 
     h, w = cleaned.shape[:2]
     mx = max(12, int(w * 0.055))
     my = max(12, int(h * 0.045))
+    # Preserve thin (<= 12px tall) full-width horizontal system divider lines even if printed in medium grey
+    soft_bin = (gray_img < 215).astype(np.uint8) * 255
+    div_len = max(60, int(w * 0.55))
+    h_divs = cv2.morphologyEx(soft_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (div_len, 1)))
+    n_hd, hd_lbl, hd_stats, _ = cv2.connectedComponentsWithStats(h_divs)
+    for k in range(1, n_hd):
+        if int(hd_stats[k][3]) <= 12 and int(hd_stats[k][2]) >= div_len:
+            cleaned[hd_lbl == k] = 0
     # Whiten outer decorative border strips (e.g. repeating musical-note frames) when dense ink sits on margins
     dark = cleaned < 200
     left_density = float(np.mean(dark[:, :mx]))
@@ -448,7 +466,7 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
     """Core horizontal-projection and barline-based page segmentation."""
     h, w = gray_img.shape[:2]
     _, raw_binary_inv = cv2.threshold(gray_img, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    binary_inv, stripped_mask = _strip_borders_and_graphics(raw_binary_inv)
+    binary_inv, stripped_mask, h_divider_ys = _strip_borders_and_graphics(raw_binary_inv)
 
     # Whiten out stripped borders and large illustrations on a working grayscale copy for system crops
     clean_gray = gray_img.copy()
@@ -498,10 +516,19 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
     for idx in music_band_indices[1:]:
         prev_cluster = sys_clusters[-1]
         prev_idx = prev_cluster[-1]
-        gap = bands[idx][0] - bands[prev_idx][1]
-        # Belongs to the same system if barlines vertically align AND cluster has < 4 voices
+        y_prev_end = bands[prev_idx][1]
+        y_cur_start = bands[idx][0]
+        gap = y_cur_start - y_prev_end
+        # Hard system break if a full-width horizontal divider line or >= 2 stacked lyric rows sit between them
+        has_divider = any(y_prev_end <= dy <= y_cur_start for dy in h_divider_ys)
+        intervening_text_rows = sum(
+            1
+            for b_i in range(prev_idx + 1, idx)
+            if 16 <= (bands[b_i][1] - bands[b_i][0]) <= 60 and _is_text_like_band(binary_inv[bands[b_i][0]:bands[b_i][1], :])
+        )
+        # Belongs to the same system if no divider/multi-verse break, barlines vertically align, and cluster < 4
         same_bars = _bars_match(band_bars[prev_idx], band_bars[idx])
-        if len(prev_cluster) < 4 and (same_bars or gap <= h * 0.035):
+        if not has_divider and intervening_text_rows < 2 and len(prev_cluster) < 4 and (same_bars or gap <= h * 0.035):
             prev_cluster.append(idx)
         else:
             sys_clusters.append([idx])
