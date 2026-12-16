@@ -31,6 +31,7 @@ def group_text_lines(boxes: list[TextBox], min_tol: float = 10.0) -> list[list[T
 def join_line_text(line: list[TextBox]) -> str:
     """Join boxes on a line and normalize spacing before punctuation."""
     raw = " ".join(b.text for b in line).strip()
+    raw = re.sub(r"\s+-([A-Za-zÀ-ÖØ-öø-ÿ])", r"-\1", raw)
     return re.sub(r"\s+([,.;:!?])", r"\1", raw)
 
 
@@ -166,7 +167,7 @@ def inject_header_credits(
     top_y = ph - 75.0
     sub_count = len(cols["subtitle"][2]) if "subtitle" in cols else 0
     sub_y = top_y - 45.0
-    bot_y = max(40.0, sub_y - (32.0 + 22.0 * sub_count if sub_count else 20.0))
+    bot_y = max(40.0, sub_y - (45.0 + 22.0 * sub_count if sub_count else 35.0))
     insert_idx = max((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "identification", "defaults")), default=0)
 
     def emit_credit(ctype: str, text: str, seg: list[TextBox], justify: str, valign: str, dy: float) -> None:
@@ -176,9 +177,11 @@ def inject_header_credits(
         existing.add(text)
         dx, _, fsize = _credit_coords(seg, img_w, img_h, page_tenths, justify == "right", justify == "center")
         dx = round(pw * 0.5, 1) if justify == "center" else dx
+        if ctype in ("composer", "lyricist"):
+            fsize = min(fsize, 11)
         cr = ET.Element("credit", page="1")
         ET.SubElement(cr, "credit-type").text = ctype
-        ET.SubElement(cr, "credit-words", **{"default-x": f"{dx:.1f}", "default-y": f"{max(40.0, dy):.1f}", "justify": justify, "valign": valign, "font-size": str(fsize)}).text = text
+        ET.SubElement(cr, "credit-words", **{"default-x": f"{dx:.1f}", "default-y": f"{max(40.0, dy):.1f}", "justify": justify, "halign": justify, "valign": valign, "font-size": str(fsize)}).text = text
         root.insert(insert_idx, cr)
         insert_idx += 1
         injected += 1
@@ -186,50 +189,50 @@ def inject_header_credits(
     emit_credit("title", title_text, lines[title_idx], "center", "top", top_y)
     for ctype, (justify, valign, phrases, first_seg) in cols.items():
         text = "\n".join(phrases)
-        emit_credit(ctype, text, first_seg, justify, valign, sub_y if ctype == "subtitle" else bot_y)
+        display_text = text
+        if ctype == "lyricist" and "\n" not in text and len(text) > 22:
+            mid = len(text) // 2
+            sp_idx = min((i for i, ch in enumerate(text) if ch == " "), key=lambda i: abs(i - mid), default=-1)
+            if sp_idx > 0:
+                display_text = text[:sp_idx] + "\n" + text[sp_idx + 1 :]
+        emit_credit(ctype, display_text, first_seg, justify, valign, sub_y if ctype == "subtitle" else bot_y)
         if ctype in ("composer", "lyricist"):
             _set_creator(root, ctype, text.replace("\n", "; "))
     return injected
 
 
-def inject_footer_rights(root: ET.Element, footer_boxes: list[TextBox], page_tenths: tuple[float, float] = (1190.0, 1684.0)) -> int:
-    """Populate bottom-centered <credit-type>rights</credit-type> from footer boxes."""
+_PAGE_NUM_RE = re.compile(r"^(?:page\s*\d+(?:\s*/\s*\d+)?|\d+\s*/\s*\d+|[-–—]\s*\d+\s*[-–—]|\d+\.?)$", re.IGNORECASE)
+
+
+def inject_footer_rights(
+    root: ET.Element, footer_boxes: list[TextBox], page_tenths: tuple[float, float] = (1190.0, 1684.0), page_num: int = 1
+) -> int:
+    """Populate merged bottom-centered <credit-type>rights</credit-type> and <identification>/<rights>."""
     lines = group_text_lines(footer_boxes, min_tol=14.0)
     if not lines:
         return 0
-    existing = {(cw.text or "").strip() for cw in root.findall("./credit/credit-words") if cw.text}
-    insert_idx = max((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "identification", "defaults", "credit")), default=0)
-    injected, pw = 0, page_tenths[0]
-    for idx, line in enumerate(lines):
+    existing = {part.strip() for cw in root.findall("./credit/credit-words") if cw.text for part in cw.text.splitlines() if part.strip()}
+    kept: list[str] = []
+    for line in lines:
         phrase = join_line_text(line)
-        if not phrase or phrase in existing:
+        if not phrase or _PAGE_NUM_RE.match(phrase) or phrase in existing or phrase in kept:
             continue
-        existing.add(phrase)
-        cr = ET.Element("credit", page="1")
-        ET.SubElement(cr, "credit-type").text = "rights"
-        ET.SubElement(cr, "credit-words", **{"default-x": f"{pw * 0.5:.1f}", "default-y": f"{60.0 - idx * 20.0:.1f}", "justify": "center", "valign": "bottom", "font-size": "9"}).text = phrase
-        root.insert(insert_idx, cr)
-        insert_idx += 1
-        injected += 1
-    return injected
-
-
-def apply_system_breaks(part_el: ET.Element, page_staffs: list[Any], offset: int, count: int, imgpos_fn: Any, is_new_page: bool) -> None:
-    """Emit <print new-page/new-system='yes'/> at detected page/system transitions."""
-    if not page_staffs or count <= 0:
-        return
-    measures = part_el.findall("measure")[offset : offset + count]
-    if is_new_page and measures and measures[0].find("print") is None:
-        measures[0].insert(0, ET.Element("print", {"new-page": "yes"}))
-    last_sys: int | None = None
-    for idx, m_el in enumerate(measures):
-        ys = [pos[1] for n in m_el.findall("note") if (pos := imgpos_fn(n)) is not None]
-        if not ys:
-            continue
-        sys_idx = min(page_staffs, key=lambda s: abs((sum(ys) / len(ys)) - (s.min_y + s.max_y) / 2.0)).system_index
-        if last_sys is not None and sys_idx != last_sys and idx > 0 and m_el.find("print") is None:
-            m_el.insert(0, ET.Element("print", {"new-system": "yes"}))
-        last_sys = sys_idx
+        kept.append(phrase)
+    if not kept:
+        return 0
+    merged = "\n".join(kept)
+    insert_idx = max((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "identification", "defaults", "credit")), default=0)
+    cr = ET.Element("credit", page=str(max(1, page_num)))
+    ET.SubElement(cr, "credit-type").text = "rights"
+    ET.SubElement(cr, "credit-words", **{"default-x": f"{page_tenths[0] * 0.5:.1f}", "default-y": "45.0", "justify": "center", "valign": "bottom", "font-size": "9"}).text = merged
+    root.insert(insert_idx, cr)
+    if page_num == 1:
+        if (ident := root.find("identification")) is None:
+            ident = ET.Element("identification")
+            root.insert(next((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "movement-title")), 0), ident)
+        if ident.find("rights") is None:
+            ET.SubElement(ident, "rights").text = " ".join(kept)
+    return 1
 
 
 def strip_forced_breaks(root: ET.Element) -> int:

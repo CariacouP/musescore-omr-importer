@@ -584,6 +584,111 @@ def test_header_credits_title_height_priority_and_no_forced_breaks() -> None:
     assert root2.findall(".//print") == []
 
 
+def test_footer_rights_dedup_page_nums_and_voice_alignment() -> None:
+    from omr_engines.musicxml_credits import inject_footer_rights
+    from omr_engines.voice_sanitizer import sanitize_measure_voices
+
+    root = ET.fromstring('<score-partwise version="4.0"><work><work-title>T</work-title></work><part id="P1"/></score-partwise>')
+    p1_footer = [
+        TextBox("© 2026 Publisher", 800.0, 3250.0, 1200.0, 3270.0, 1.0, "pdf"),
+        TextBox("Page", 1200.0, 3300.0, 1260.0, 3320.0, 1.0, "pdf"),
+        TextBox("1", 1270.0, 3300.0, 1290.0, 3320.0, 1.0, "pdf"),
+        TextBox("- 2 -", 1200.0, 3340.0, 1290.0, 3360.0, 1.0, "pdf"),
+    ]
+    assert inject_footer_rights(root, p1_footer, (1200.0, 1700.0), page_num=1) == 1
+    assert inject_footer_rights(root, p1_footer, (1200.0, 1700.0), page_num=2) == 0
+    rights_credits = [c for c in root.findall("credit") if c.findtext("credit-type") == "rights"]
+    assert len(rights_credits) == 1
+    cw = rights_credits[0].find("credit-words")
+    assert cw is not None and cw.text == "© 2026 Publisher" and float(cw.get("default-y") or 0) > 0
+    assert root.findtext("./identification/rights") == "© 2026 Publisher"
+
+    xml = """<score-partwise version="4.0"><part id="P1">
+      <measure number="1">
+        <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+        <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type><!-- imgpos: 400, 400 --></note>
+        <note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type><!-- imgpos: 700, 400 --></note>
+        <backup><duration>8</duration></backup>
+        <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><voice>2</voice><type>half</type><!-- imgpos: 705, 450 --></note>
+      </measure>
+      <measure number="2">
+        <note><pitch><step>E</step><octave>5</octave></pitch><duration>6</duration><voice>1</voice><type>half</type><dot/></note>
+        <note><pitch><step>F</step><octave>5</octave></pitch><duration>4</duration><voice>1</voice><type>half</type></note>
+      </measure>
+    </part></score-partwise>"""
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    v_root = ET.parse(__import__("io").StringIO(xml), parser=parser).getroot()
+    assert sanitize_measure_voices(v_root) >= 2
+    m1, m2 = v_root.findall("./part/measure")
+    assert m1.findtext("./forward/duration") == "4"
+    m2_v1 = m2.findall("note")
+    assert sum(int(n.findtext("duration") or 0) for n in m2_v1) == 8
+    assert m2_v1[-1].findtext("type") == "quarter"
+
+
+def test_regroup_page_systems_equalize_parts_and_non_fatal_pdf_export(tmp_path: Path) -> None:
+    from omr_engines.base import OmrEngineError, OmrResult
+    from omr_engines.homr_geometry import regroup_page_systems
+    from omr_engines.voice_sanitizer import equalize_part_measures
+
+    class FakeMS:
+        def __init__(self, staffs: list[SimpleNamespace], conns: list[Any]) -> None:
+            self.staffs = staffs
+            self.connections = conns
+
+    ungrouped = [FakeMS([SimpleNamespace(min_y=float(i * 100))], []) for i in range(8)]
+    grouped = regroup_page_systems(ungrouped, 4, FakeMS)
+    assert [len(m.staffs) for m in grouped] == [4, 4]
+    assert regroup_page_systems(grouped, 4, FakeMS) is grouped
+    assert len(regroup_page_systems([FakeMS([SimpleNamespace(min_y=float(i * 100))], []) for i in range(9)], 4, FakeMS)) == 9
+
+    xml = """<score-partwise version="4.0">
+      <part id="P1">
+        <measure number="1"><attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+          <note><pitch><step>C</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note></measure>
+        <measure number="2"><note><pitch><step>D</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note></measure>
+        <measure number="3"><attributes><time><beats>3</beats><beat-type>4</beat-type></time></attributes>
+          <note><pitch><step>E</step><octave>5</octave></pitch><duration>6</duration><voice>1</voice></note></measure>
+        <measure number="4"><note><pitch><step>F</step><octave>5</octave></pitch><duration>6</duration><voice>1</voice></note></measure>
+      </part>
+      <part id="P2">
+        <measure number="1"><attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+          <note><pitch><step>C</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note></measure>
+        <measure number="2"><note><pitch><step>D</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice></note></measure>
+      </part>
+    </score-partwise>"""
+    eq_root = ET.fromstring(xml)
+    assert equalize_part_measures(eq_root) == 2
+    p2_ms = eq_root.findall("./part[@id='P2']/measure")
+    assert len(p2_ms) == 4
+    assert p2_ms[2].findtext("./attributes/time/beats") == "3"
+    assert p2_ms[2].findtext("./note/duration") == "6" and p2_ms[2].find("./note/rest[@measure='yes']") is not None
+    assert p2_ms[3].findtext("./note/duration") == "6"
+
+    img = tmp_path / "p1.png"
+    Image.new("RGB", (100, 100), "white").save(img)
+    out_dir = tmp_path / "out"
+    status_file = tmp_path / "status.json"
+
+    class StubEngine:
+        name = "homr"
+        def run(self, image_paths: list[Path], work_dir: Path, output_path: Path, source_input: Path | None = None) -> OmrResult:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(SAMPLE_SCORE_XML, encoding="utf-8")
+            return OmrResult(input_path=source_input or image_paths[0], output_musicxml=output_path, engine="homr", pages_processed=1)
+
+    with patch("omr_worker.get_engine", return_value=StubEngine()), \
+         patch("omr_worker.export_musicxml_to_pdf", side_effect=OmrEngineError("mscore failed (exit=40)")):
+        out_xml = omr_worker.run_omr_pipeline(
+            str(img), str(out_dir), status_file=status_file, export_pdf=True, verify_concordance=True
+        )
+    assert out_xml.is_file()
+    status = json.loads(status_file.read_text(encoding="utf-8"))
+    assert status["status"] == "done" and "exit=40" in status["export_warning"]
+
+
+
+
 
 
 

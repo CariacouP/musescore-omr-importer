@@ -52,7 +52,11 @@ class HomrEngine(OmrEngine):
 
         if self.use_direct_api:
             try:
-                produced_path, geometries = run_homr_direct(image_paths, work_dir, output_path)
+                produced_path, geometries = (
+                    run_homr_direct(image_paths, work_dir, output_path, source_input=source_input)
+                    if source_input is not None
+                    else run_homr_direct(image_paths, work_dir, output_path)
+                )
                 validate_musicxml(produced_path)
                 return OmrResult(
                     engine=self.name,

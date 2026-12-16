@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from omr_engines.homr_geometry import PageGeometry
-from omr_engines.text_tokens import TextBox, TextSource, decode_music_dynamic, normalize_line_tokens
+from omr_engines.text_tokens import TextBox, TextSource, decode_music_dynamic, is_legacy_music_glyph_token, normalize_line_tokens
 
 _normalize_line_tokens = normalize_line_tokens
 _OCR_INSTANCE: Any | None = None
@@ -21,38 +21,38 @@ _GLYPH_CHARS: frozenset[str] = frozenset("œŒπΠµ∆∑∏√∞≈≠≤≥�
 
 
 def _is_usable_char(ch: str) -> bool:
-    if not ch:
-        return False
-    code = ord(ch)
-    return not (0xE000 <= code <= 0xF8FF) and (code >= 32 or ch in ("\t", "\n", "\r"))
+    return bool(ch) and not (0xE000 <= (c := ord(ch)) <= 0xF8FF) and (c >= 32 or ch in ("\t", "\n", "\r"))
 
 
 def _is_symbol_glyph(ch: str) -> bool:
-    code = ord(ch)
-    if 0xE000 <= code <= 0xF8FF or ch in _GLYPH_CHARS:
-        return True
-    return code > 0x024F and ch not in "’‘“”—–…€"
+    c = ord(ch)
+    return 0xE000 <= c <= 0xF8FF or ch in _GLYPH_CHARS or (c > 0x024F and ch not in "’‘“”—–…€")
 
 
 def _detect_music_fonts(char_fonts: list[tuple[str, str]]) -> set[str]:
-    """Identify music/symbol fonts via font keywords, PUA density, or glyph density."""
+    """Identify pure music/symbol fonts via keywords, PUA density, or glyph density without prose."""
     stats: dict[str, list[int]] = {}
+    run_len: dict[str, int] = {}
+    word_chars: dict[str, int] = {}
     for ch, font in char_fonts:
         if not font or ch.isspace():
+            run_len[font] = 0
             continue
-        entry = stats.setdefault(font, [0, 0, 0])  # [total, pua, symbol]
+        entry = stats.setdefault(font, [0, 0, 0])
         entry[0] += 1
-        if 0xE000 <= ord(ch) <= 0xF8FF:
-            entry[1] += 1
-        if _is_symbol_glyph(ch):
-            entry[2] += 1
-    music_fonts: set[str] = set()
-    for font, (total, pua, sym) in stats.items():
-        if any(kw in font for kw in MUSIC_FONT_KEYWORDS):
-            music_fonts.add(font)
-        elif total > 0 and (pua / total >= 0.25 or (total >= 4 and sym / total >= 0.25)):
-            music_fonts.add(font)
-    return music_fonts
+        entry[1] += int(0xE000 <= ord(ch) <= 0xF8FF)
+        entry[2] += int(_is_symbol_glyph(ch))
+        if "a" <= ch <= "z":
+            run_len[font] = run_len.get(font, 0) + 1
+            word_chars[font] = word_chars.get(font, 0) + (3 if run_len[font] == 3 else (1 if run_len[font] > 3 else 0))
+        else:
+            run_len[font] = 0
+    return {
+        font for font, (total, pua, sym) in stats.items()
+        if any(kw in font for kw in MUSIC_FONT_KEYWORDS)
+        or (total > 0 and pua / total >= 0.25)
+        or (total >= 4 and sym / total >= 0.25 and word_chars.get(font, 0) < 15)
+    }
 
 
 def _get_char_font_lower(tp: Any, char_idx: int, buf: Any, flags: Any) -> str:
@@ -140,7 +140,7 @@ def _extract_pdf_text_boxes(source_pdf: Path, page_index: int, dpi: int) -> list
                         run = []
                 run.append((ch, x0, y0, x1, y1))
             boxes.extend(_split_hyphenated_chars(run, "pdf", 1.0))
-            return normalize_line_tokens(boxes)
+            return normalize_line_tokens([b for b in boxes if not is_legacy_music_glyph_token(b.text)])
         finally:
             page.close()
     finally:
@@ -216,21 +216,26 @@ def _extract_rapidocr_text_boxes(image_path: Path, geometry: PageGeometry | None
     return normalize_line_tokens(raw_boxes)
 
 
+def _ocr_overlaps_pdf(ob: TextBox, pb: TextBox) -> bool:
+    if (pb.x0 - 6.0) <= ob.cx <= (pb.x1 + 6.0) and (pb.y0 - 6.0) <= ob.cy <= (pb.y1 + 6.0):
+        return True
+    if abs(ob.cy - pb.cy) <= max(14.0, pb.height * 0.9):
+        ox = min(ob.x1, pb.x1) - max(ob.x0, pb.x0)
+        if ox > 0 and ox >= 0.25 * min(max(1.0, ob.width), max(1.0, pb.width)):
+            return True
+        if ob.text.strip().lower() == pb.text.strip().lower() and abs(ob.cx - pb.cx) <= max(60.0, pb.width * 1.5):
+            return True
+    return False
+
+
 def _merge_pdf_and_ocr(pdf_boxes: list[TextBox], ocr_boxes: list[TextBox]) -> list[TextBox]:
-    extra = [
-        ob for ob in ocr_boxes
-        if not any((pb.x0 - 6.0) <= ob.cx <= (pb.x1 + 6.0) and (pb.y0 - 6.0) <= ob.cy <= (pb.y1 + 6.0) for pb in pdf_boxes)
-    ]
+    extra = [ob for ob in ocr_boxes if not any(_ocr_overlaps_pdf(ob, pb) for pb in pdf_boxes)]
     return [*pdf_boxes, *extra]
 
 
 def extract_text_boxes(
-    image_path: Path,
-    source_pdf: Path | None,
-    page_index: int,
-    dpi: int = 300,
-    geometry: PageGeometry | None = None,
-    include_image_ocr: bool = False,
+    image_path: Path, source_pdf: Path | None, page_index: int, dpi: int = 300,
+    geometry: PageGeometry | None = None, include_image_ocr: bool = False,
 ) -> list[TextBox]:
     """Extract text boxes from a PDF text layer when available, else RapidOCR on the image."""
     pdf_boxes: list[TextBox] = []

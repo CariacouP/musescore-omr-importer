@@ -8,23 +8,55 @@ import xml.etree.ElementTree as ET
 from omr_engines.text_tokens import TextBox
 
 
+def _lis_indices(xs: list[float]) -> list[int]:
+    """Return indices of a Longest Non-Decreasing Subsequence of xs."""
+    n = len(xs)
+    if n <= 1:
+        return list(range(n))
+    dp = [1] * n
+    prev = [-1] * n
+    for i in range(n):
+        for j in range(i):
+            if xs[j] <= xs[i] and dp[j] + 1 >= dp[i]:
+                dp[i] = dp[j] + 1
+                prev[i] = j
+    best_end = max(range(n), key=lambda i: dp[i])
+    out: list[int] = []
+    cur = best_end
+    while cur != -1:
+        out.append(cur)
+        cur = prev[cur]
+    out.reverse()
+    return out
+
+
 def monotonize_xs(xs: list[float]) -> list[float]:
-    """Enforce non-decreasing note x-coordinates via Pool Adjacent Violators."""
-    blocks: list[list[float | int]] = []
-    for x in xs:
-        blocks.append([float(x), 1])
-        while len(blocks) >= 2:
-            m_prev = float(blocks[-2][0]) / int(blocks[-2][1])
-            m_curr = float(blocks[-1][0]) / int(blocks[-1][1])
-            if m_prev <= m_curr:
-                break
-            last = blocks.pop()
-            blocks[-1][0] = float(blocks[-1][0]) + float(last[0])
-            blocks[-1][1] = int(blocks[-1][1]) + int(last[1])
-    result: list[float] = []
-    for total, count in blocks:
-        mean_x = float(total) / int(count)
-        result.extend([mean_x] * int(count))
+    """Enforce non-decreasing note x-coordinates by rejecting backwards outliers via LIS."""
+    vals = [float(x) for x in xs]
+    n = len(vals)
+    if n <= 1:
+        return vals
+    inliers = _lis_indices(vals)
+    if len(inliers) == n:
+        return vals
+    steps = sorted(
+        (vals[b] - vals[a]) / (b - a)
+        for a, b in zip(inliers, inliers[1:])
+        if b > a and vals[b] > vals[a]
+    )
+    med_step = steps[len(steps) // 2] if steps else 50.0
+    result = list(vals)
+    first = inliers[0]
+    for i in range(first):
+        result[i] = vals[first] - med_step * (first - i)
+    for a, b in zip(inliers, inliers[1:]):
+        if b - a > 1:
+            span = vals[b] - vals[a]
+            for i in range(a + 1, b):
+                result[i] = vals[a] + span * ((i - a) / (b - a))
+    last = inliers[-1]
+    for i in range(last + 1, n):
+        result[i] = vals[last] + med_step * (i - last)
     return result
 
 
@@ -93,14 +125,15 @@ def align_lyrics_dp(
     return pairs
 
 
-def write_lyric(note_el: ET.Element, box: TextBox, verse: str, in_word: bool) -> bool:
+def write_lyric(note_el: ET.Element, box: TextBox, verse: str, in_word: bool, placement: str | None = None) -> bool:
     """Attach a MusicXML <lyric> element and return updated hyphenation state."""
-    if any(el.get("number", "1") == verse for el in note_el.findall("lyric")):
+    if any(el.get("number", "1") == verse and el.get("placement") == placement for el in note_el.findall("lyric")):
         return in_word
     raw_txt = box.text.strip()
     has_trail = raw_txt.endswith("-") and len(raw_txt) > 1
     role = ("middle" if has_trail else "end") if in_word else ("begin" if has_trail else "single")
-    lyr_el = ET.SubElement(note_el, "lyric", number=verse)
+    attrs = {"number": verse, **({"placement": placement} if placement else {})}
+    lyr_el = ET.SubElement(note_el, "lyric", **attrs)
     ET.SubElement(lyr_el, "syllabic").text = role
     ET.SubElement(lyr_el, "text").text = raw_txt.strip("-") or raw_txt
     return has_trail

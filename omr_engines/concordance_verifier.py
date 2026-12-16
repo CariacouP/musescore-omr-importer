@@ -67,7 +67,10 @@ def _score_title(
         if not cands:
             return []
         best = max(cands, key=lambda it: it[0].height)
-        return sorted([it for it in cands if abs(it[2] - best[2]) <= 0.015], key=lambda x: x[1])
+        return sorted(
+            [it for it in cands if abs(it[2] - best[2]) <= 0.015 and it[0].height >= best[0].height * 0.65],
+            key=lambda x: x[1],
+        )
 
     o_line, r_line = top_line(orig0), top_line(rend0)
     o_txt, r_txt = " ".join(it[0].text for it in o_line).strip(), " ".join(it[0].text for it in r_line).strip()

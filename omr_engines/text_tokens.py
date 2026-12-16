@@ -35,6 +35,16 @@ def decode_music_dynamic(ch: str) -> str | None:
     return LEGACY_MUSIC_DYNAMICS.get(ch)
 
 
+def is_legacy_music_glyph_token(text: str) -> bool:
+    """Return True when a token is an unmistakable legacy music-font glyph (notehead, rest, fermata)."""
+    t = text.strip()
+    if not t or any(ch in t for ch in "∑‰˙"):
+        return True
+    if t in {"w", "U", "V", "&", "?", "Œ", "Ó", "œ", "b", "#"}:
+        return True
+    return t.startswith("œ") and all(ch in "œb#n()." for ch in t)
+
+
 @dataclass(frozen=True)
 class TextBox:
     """Recognized text token with pixel bounding box in input image space."""
@@ -86,8 +96,8 @@ def normalize_line_tokens(boxes: list[TextBox]) -> list[TextBox]:
     for line in lines:
         line_out: list[TextBox] = []
         for box in sorted(line, key=lambda b: b.x0):
-            if box.text == "-":
-                if line_out and not line_out[-1].text.endswith("-"):
+            if box.text in {"-", "--"}:
+                if line_out and not line_out[-1].text.endswith("-") and (box.x0 - line_out[-1].x1) <= max(60.0, line_out[-1].height * 3.0):
                     line_out[-1] = _union_box(line_out[-1], box, line_out[-1].text + "-")
                 continue
             if line_out and (box.x0 - line_out[-1].x1) <= max(14.0, line_out[-1].height * 0.5):

@@ -186,25 +186,42 @@ def resolve_measure_by_imgpos(
     sys_idx: int,
     cx: float,
     imgpos_fn: Any,
+    all_page_ms: list[list[ET.Element]] | None = None,
+    all_staffs: list[Any] | None = None,
 ) -> ET.Element | None:
     """Find the exact XML <measure> on (part, sys_idx) containing the closest note in x."""
     if not part_staffs:
         return None
-    best: tuple[float, ET.Element] | None = None
-    for m_el in xml_ms:
-        for n_el in m_el.findall("note"):
-            if n_el.find("chord") is not None:
+    best: tuple[float, int] | None = None
+    sources = (
+        [(p_ms, [s for s in all_staffs if s.part_index == pi]) for pi, p_ms in enumerate(all_page_ms)]
+        if (all_page_ms and all_staffs)
+        else [(xml_ms, part_staffs)]
+    )
+    for prefer_pitched in (True, False):
+        for p_ms, p_staffs in sources:
+            if not p_staffs:
                 continue
-            pos = imgpos_fn(n_el)
-            if pos is None:
-                continue
-            st = min(part_staffs, key=lambda s: abs(pos[1] - (s.min_y + s.max_y) / 2.0))
-            if st.system_index != sys_idx:
-                continue
-            dist = abs(pos[0] - cx)
-            if best is None or dist < best[0]:
-                best = (dist, m_el)
-    return best[1] if best is not None else None
+            for m_idx, m_el in enumerate(p_ms):
+                if m_idx >= len(xml_ms):
+                    break
+                for n_el in m_el.findall("note"):
+                    if n_el.find("chord") is not None:
+                        continue
+                    if prefer_pitched and n_el.find("rest") is not None:
+                        continue
+                    pos = imgpos_fn(n_el)
+                    if pos is None:
+                        continue
+                    st = min(p_staffs, key=lambda s: abs(pos[1] - (s.min_y + s.max_y) / 2.0))
+                    if st.system_index != sys_idx:
+                        continue
+                    dist = abs(pos[0] - cx)
+                    if best is None or dist < best[0]:
+                        best = (dist, m_idx)
+        if best is not None:
+            return xml_ms[best[1]]
+    return None
 
 
 def clear_existing_dynamics(parts: list[ET.Element], offsets: list[int], p_counts: dict[int, int]) -> None:

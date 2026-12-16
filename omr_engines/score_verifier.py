@@ -53,6 +53,9 @@ def _check_measure_rhythm(measure_el: ET.Element, divisions: int, beats: int, be
         return True
     expected = divisions * beats * (4.0 / max(1, beat_type))
     primary = voice_totals.get("1", next(iter(voice_totals.values())))
+    if measure_el.get("number") == "1" and 0.0 < primary < expected - 0.01:
+        measure_el.set("implicit", "yes")
+        return True
     return abs(primary - expected) <= 0.01
 
 
@@ -72,13 +75,23 @@ def _split_syllable_text(text: str, allow_heuristic: bool = True) -> tuple[str, 
     return None
 
 
-def _repair_measure_lyrics(measure_el: ET.Element) -> tuple[int, bool]:
-    attacked = attacked_notes_in_measure(measure_el)
+def _repair_measure_lyrics(measure_el: ET.Element, staff_number: int | None = None) -> tuple[int, bool]:
+    if staff_number is None:
+        staves = sorted({int((n.findtext("staff") or "1").strip()) for n in measure_el.findall("note") if (n.findtext("staff") or "1").strip().isdigit()})
+        if len(staves) > 1:
+            adj, ok = 0, True
+            for st in staves:
+                a, s_ok = _repair_measure_lyrics(measure_el, staff_number=st)
+                adj, ok = adj + a, ok and s_ok
+            return adj, ok
+    attacked = attacked_notes_in_measure(measure_el, staff_number=staff_number)
+    st_str = str(staff_number) if staff_number is not None else None
     verse_notes = [
         (n, l_el)
         for n in measure_el.findall("note")
+        if st_str is None or (n.findtext("staff") or "1").strip() == st_str
         for l_el in n.findall("lyric")
-        if l_el.get("number", "1") == "1" and (l_el.findtext("text") or "").strip()
+        if l_el.get("number", "1") == "1" and l_el.get("placement") != "above" and (l_el.findtext("text") or "").strip()
     ]
     if not verse_notes:
         return 0, True
