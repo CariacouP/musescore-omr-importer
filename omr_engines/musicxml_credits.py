@@ -48,27 +48,19 @@ def _split_line_columns(line: list[TextBox]) -> list[list[TextBox]]:
 
 
 def apply_page_defaults(root: ET.Element, geom: PageGeometry, dpi: int = 300) -> tuple[float, float]:
-    """Populate <defaults> scaling and <page-layout> from PageGeometry staff/page sizes."""
+    """Populate <defaults> scaling and balanced <page-layout> margins from PageGeometry."""
     eff_dpi = float(max(72, dpi))
     w_mm = (geom.image_width / eff_dpi) * 25.4 if geom.image_width > 0 else 210.0
     h_mm = (geom.image_height / eff_dpi) * 25.4 if geom.image_height > 0 else 297.0
     if geom.staffs:
         med_u = median(s.unit_size for s in geom.staffs)
-        staff_h_mm = min(8.2, max(3.8, 4.0 * (med_u / eff_dpi) * 25.4))
+        staff_h_mm = min(7.056, max(4.8, 4.0 * (med_u / eff_dpi) * 25.4))
     else:
         staff_h_mm = 7.056
 
-    px_to_tenths = (25.4 / eff_dpi) * (40.0 / staff_h_mm)
     page_w_t = round(w_mm * 40.0 / staff_h_mm, 2)
     page_h_t = round(h_mm * 40.0 / staff_h_mm, 2)
-
-    if geom.staffs and geom.image_width > 0 and geom.image_height > 0:
-        left_t = round(max(40.0, min(s.min_x for s in geom.staffs) * px_to_tenths * 0.75), 2)
-        right_t = round(max(40.0, (geom.image_width - max(s.max_x for s in geom.staffs)) * px_to_tenths * 0.75), 2)
-        top_t = round(max(50.0, min(s.min_y for s in geom.staffs) * px_to_tenths * 0.35), 2)
-        bot_t = round(max(50.0, (geom.image_height - max(s.max_y for s in geom.staffs)) * px_to_tenths * 0.35), 2)
-    else:
-        left_t = right_t = top_t = bot_t = 70.0
+    margin_t = round(15.0 * 40.0 / staff_h_mm, 2)
 
     defaults = root.find("defaults")
     if defaults is None:
@@ -83,17 +75,8 @@ def apply_page_defaults(root: ET.Element, geom: PageGeometry, dpi: int = 300) ->
     ET.SubElement(layout, "page-height").text = f"{page_h_t:.2f}"
     ET.SubElement(layout, "page-width").text = f"{page_w_t:.2f}"
     margins = ET.SubElement(layout, "page-margins", type="both")
-    for tag, val in (("left-margin", left_t), ("right-margin", right_t), ("top-margin", top_t), ("bottom-margin", bot_t)):
-        ET.SubElement(margins, tag).text = f"{val:.2f}"
-    if len({s.system_index for s in geom.staffs}) >= 4:
-        n_sys = len({s.system_index for s in geom.staffs})
-        sys_d = "45" if n_sys >= 5 else "60"
-        st_d = "42" if n_sys >= 5 else "52"
-        sys_l = ET.SubElement(defaults, "system-layout")
-        ET.SubElement(sys_l, "system-distance").text = sys_d
-        ET.SubElement(sys_l, "top-system-distance").text = sys_d
-        st_l = ET.SubElement(defaults, "staff-layout")
-        ET.SubElement(st_l, "staff-distance").text = st_d
+    for tag in ("left-margin", "right-margin", "top-margin", "bottom-margin"):
+        ET.SubElement(margins, tag).text = f"{margin_t:.2f}"
     return page_w_t, page_h_t
 
 
@@ -118,86 +101,105 @@ def _credit_coords(
     return def_x, def_y, font_pt
 
 
-def inject_header_credits(
-    root: ET.Element,
-    header_boxes: list[TextBox],
-    img_w: int,
-    img_h: int = 0,
-    page_tenths: tuple[float, float] = (1190.0, 1684.0),
-) -> int:
-    """Populate <work-title> and non-overlapping positioned <credit> elements."""
-    lines = group_text_lines(header_boxes, min_tol=24.0)
-    if not lines:
-        return 0
-    injected = 0
-    title_text = join_line_text(lines[0])
-    if not title_text:
-        return 0
+def _pick_title_index(lines: list[list[TextBox]]) -> int:
+    return max(
+        range(len(lines)),
+        key=lambda i: (int(len(t := join_line_text(lines[i])) >= 2 and not re.match(r"^\W*\d+\W*$", t)), max(b.height for b in lines[i]), -i),
+    )
 
-    work = root.find("work")
-    if work is None:
+
+def _set_creator(root: ET.Element, role: str, text: str) -> None:
+    if (ident := root.find("identification")) is None:
+        ident = ET.Element("identification")
+        root.insert(next((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "movement-title")), 0), ident)
+    if not any(c.get("type") == role and (c.text or "").strip() for c in ident.findall("creator")):
+        ET.SubElement(ident, "creator", type=role).text = text
+
+
+def inject_header_credits(
+    root: ET.Element, header_boxes: list[TextBox], img_w: int, img_h: int = 0, page_tenths: tuple[float, float] = (1190.0, 1684.0)
+) -> int:
+    """Populate <work-title>, <identification>, and non-overlapping positioned <credit> blocks."""
+    lines = group_text_lines(header_boxes, min_tol=24.0)
+    if not lines or not (title_text := join_line_text(lines[(title_idx := _pick_title_index(lines))])):
+        return 0
+    if (work := root.find("work")) is None:
         work = ET.Element("work")
         root.insert(0, work)
-    wt = work.find("work-title")
-    if wt is None:
+    if (wt := work.find("work-title")) is None:
         wt = ET.SubElement(work, "work-title")
-    if not (wt.text or "").strip() or (lines[0][0].source == "pdf"):
+    injected = 0
+    if not (wt.text or "").strip() or (lines[title_idx][0].source == "pdf"):
         wt.text = title_text
         injected += 1
 
     existing = {(cw.text or "").strip() for cw in root.findall("./credit/credit-words") if cw.text}
-    insert_idx = 1 if root.find("work") is not None else 0
-    pw, _ = page_tenths
-
-    def emit_credit(ctype: str, text: str, seg: list[TextBox], justify: str) -> None:
-        nonlocal insert_idx, injected
-        if not text or text in existing:
-            return
-        existing.add(text)
-        dx, dy, fsize = _credit_coords(seg, img_w, img_h, page_tenths, justify == "right", justify == "center")
-        if justify == "center":
-            dx = round(pw * 0.5, 1)
-        cr = ET.Element("credit", page="1")
-        ET.SubElement(cr, "credit-type").text = ctype
-        ET.SubElement(cr, "credit-words", **{
-            "default-x": f"{dx:.1f}", "default-y": f"{max(40.0, dy):.1f}",
-            "justify": justify, "valign": "top", "font-size": str(fsize),
-        }).text = text
-        root.insert(insert_idx, cr)
-        insert_idx += 1
-        injected += 1
-
-    emit_credit("title", title_text, lines[0], "center")
+    pw, ph = page_tenths
     page_w = float(img_w or 2480)
-    cols: dict[str, tuple[str, list[str], list[TextBox]]] = {}
-    for line in lines[1:]:
+    right_segs: list[tuple[str, list[TextBox]]] = []
+    other_segs: list[tuple[str, list[TextBox], float, float]] = []
+    for idx, line in enumerate(lines):
+        if idx == title_idx:
+            continue
         for seg in _split_line_columns(line):
             phrase = join_line_text(seg)
             if not phrase or phrase in existing:
                 continue
             cx = sum(b.cx for b in seg) / len(seg)
-            justify = "right" if cx > page_w * 0.58 else ("left" if cx < page_w * 0.35 else "center")
-            ctype = "composer" if justify == "right" else "subtitle"
-            if justify not in cols:
-                cols[justify] = (ctype, [phrase], seg)
+            x0_s, span = min(b.x0 for b in seg), max(b.x1 for b in seg) - min(b.x0 for b in seg)
+            if x0_s > page_w * 0.50 or (cx > page_w * 0.62 and span <= page_w * 0.45):
+                right_segs.append((phrase, seg))
             else:
-                cols[justify][1].append(phrase)
-    for justify, (ctype, phrases, first_seg) in cols.items():
-        emit_credit(ctype, "\n".join(phrases), first_seg, justify)
+                other_segs.append((phrase, seg, cx, span))
+
+    cols: dict[str, tuple[str, str, list[str], list[TextBox]]] = {}
+    if right_segs:
+        cols["composer"] = ("right", "bottom", [p for p, _ in right_segs], right_segs[0][1])
+    if other_segs:
+        all_narrow_left = all(cx < page_w * 0.35 and sp <= page_w * 0.35 for _, _, cx, sp in other_segs)
+        if all_narrow_left:
+            cols["lyricist"] = ("left", "bottom", [p for p, _, _, _ in other_segs], other_segs[0][1])
+        else:
+            all_left = all(cx < page_w * 0.40 for _, _, cx, _ in other_segs)
+            cols["subtitle"] = ("left" if all_left else "center", "top", [p for p, _, _, _ in other_segs], other_segs[0][1])
+
+    top_y = ph - 75.0
+    sub_count = len(cols["subtitle"][2]) if "subtitle" in cols else 0
+    sub_y = top_y - 45.0
+    bot_y = max(40.0, sub_y - (32.0 + 22.0 * sub_count if sub_count else 20.0))
+    insert_idx = max((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "identification", "defaults")), default=0)
+
+    def emit_credit(ctype: str, text: str, seg: list[TextBox], justify: str, valign: str, dy: float) -> None:
+        nonlocal insert_idx, injected
+        if not text or text in existing:
+            return
+        existing.add(text)
+        dx, _, fsize = _credit_coords(seg, img_w, img_h, page_tenths, justify == "right", justify == "center")
+        dx = round(pw * 0.5, 1) if justify == "center" else dx
+        cr = ET.Element("credit", page="1")
+        ET.SubElement(cr, "credit-type").text = ctype
+        ET.SubElement(cr, "credit-words", **{"default-x": f"{dx:.1f}", "default-y": f"{max(40.0, dy):.1f}", "justify": justify, "valign": valign, "font-size": str(fsize)}).text = text
+        root.insert(insert_idx, cr)
+        insert_idx += 1
+        injected += 1
+
+    emit_credit("title", title_text, lines[title_idx], "center", "top", top_y)
+    for ctype, (justify, valign, phrases, first_seg) in cols.items():
+        text = "\n".join(phrases)
+        emit_credit(ctype, text, first_seg, justify, valign, sub_y if ctype == "subtitle" else bot_y)
+        if ctype in ("composer", "lyricist"):
+            _set_creator(root, ctype, text.replace("\n", "; "))
     return injected
 
 
-def inject_footer_rights(
-    root: ET.Element, footer_boxes: list[TextBox], page_tenths: tuple[float, float] = (1190.0, 1684.0)
-) -> int:
+def inject_footer_rights(root: ET.Element, footer_boxes: list[TextBox], page_tenths: tuple[float, float] = (1190.0, 1684.0)) -> int:
     """Populate bottom-centered <credit-type>rights</credit-type> from footer boxes."""
     lines = group_text_lines(footer_boxes, min_tol=14.0)
     if not lines:
         return 0
     existing = {(cw.text or "").strip() for cw in root.findall("./credit/credit-words") if cw.text}
-    insert_idx = len(root.findall("work")) + len(root.findall("credit"))
-    injected = 0
-    pw, _ = page_tenths
+    insert_idx = max((i + 1 for i, c in enumerate(list(root)) if c.tag in ("work", "identification", "defaults", "credit")), default=0)
+    injected, pw = 0, page_tenths[0]
     for idx, line in enumerate(lines):
         phrase = join_line_text(line)
         if not phrase or phrase in existing:
@@ -205,24 +207,14 @@ def inject_footer_rights(
         existing.add(phrase)
         cr = ET.Element("credit", page="1")
         ET.SubElement(cr, "credit-type").text = "rights"
-        ET.SubElement(cr, "credit-words", **{
-            "default-x": f"{pw * 0.5:.1f}", "default-y": f"{60.0 - idx * 20.0:.1f}",
-            "justify": "center", "valign": "bottom", "font-size": "9",
-        }).text = phrase
+        ET.SubElement(cr, "credit-words", **{"default-x": f"{pw * 0.5:.1f}", "default-y": f"{60.0 - idx * 20.0:.1f}", "justify": "center", "valign": "bottom", "font-size": "9"}).text = phrase
         root.insert(insert_idx, cr)
         insert_idx += 1
         injected += 1
     return injected
 
 
-def apply_system_breaks(
-    part_el: ET.Element,
-    page_staffs: list[Any],
-    offset: int,
-    count: int,
-    imgpos_fn: Any,
-    is_new_page: bool,
-) -> None:
+def apply_system_breaks(part_el: ET.Element, page_staffs: list[Any], offset: int, count: int, imgpos_fn: Any, is_new_page: bool) -> None:
     """Emit <print new-page/new-system='yes'/> at detected page/system transitions."""
     if not page_staffs or count <= 0:
         return
@@ -231,14 +223,22 @@ def apply_system_breaks(
         measures[0].insert(0, ET.Element("print", {"new-page": "yes"}))
     last_sys: int | None = None
     for idx, m_el in enumerate(measures):
-        ys = [
-            pos[1] for n in m_el.findall("note")
-            if (pos := imgpos_fn(n)) is not None
-        ]
+        ys = [pos[1] for n in m_el.findall("note") if (pos := imgpos_fn(n)) is not None]
         if not ys:
             continue
-        avg_y = sum(ys) / len(ys)
-        sys_idx = min(page_staffs, key=lambda s: abs(avg_y - (s.min_y + s.max_y) / 2.0)).system_index
+        sys_idx = min(page_staffs, key=lambda s: abs((sum(ys) / len(ys)) - (s.min_y + s.max_y) / 2.0)).system_index
         if last_sys is not None and sys_idx != last_sys and idx > 0 and m_el.find("print") is None:
             m_el.insert(0, ET.Element("print", {"new-system": "yes"}))
         last_sys = sys_idx
+
+
+def strip_forced_breaks(root: ET.Element) -> int:
+    """Remove forced new-system and new-page attributes/elements emitted by OMR."""
+    stripped = 0
+    for m_el in root.findall("./part/measure"):
+        for pr in list(m_el.findall("print")):
+            if any(pr.attrib.pop(a, None) is not None for a in ("new-system", "new-page")):
+                stripped += 1
+            if not pr.attrib and len(pr) == 0:
+                m_el.remove(pr)
+    return stripped

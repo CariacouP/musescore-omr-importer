@@ -128,17 +128,16 @@ def test_apply_page_defaults_non_overlapping_credits_and_volta_ordinal_filter() 
 
     header_boxes = [
         TextBox("Le grain de blé", 1000.0, 80.0, 1500.0, 130.0, 1.0, "pdf"),
-        TextBox("Subtitle line 1", 300.0, 190.0, 900.0, 215.0, 1.0, "pdf"),
-        TextBox("Subtitle line 2", 300.0, 220.0, 900.0, 245.0, 1.0, "pdf"),
+        TextBox("Wide centered subtitle", 500.0, 150.0, 1900.0, 175.0, 1.0, "pdf"),
+        TextBox("Paroles line 1", 300.0, 190.0, 800.0, 215.0, 1.0, "pdf"),
+        TextBox("Paroles line 2", 300.0, 220.0, 800.0, 245.0, 1.0, "pdf"),
         TextBox("Composer", 2000.0, 220.0, 2350.0, 245.0, 1.0, "pdf"),
     ]
     inject_header_credits(root, header_boxes, 2480, 3509, (pw, ph))
-    subs = [
-        c.findtext("credit-words") or ""
-        for c in root.findall("credit")
-        if c.findtext("credit-type") == "subtitle"
-    ]
-    assert subs == ["Subtitle line 1\nSubtitle line 2"]
+    credits = {c.findtext("credit-type"): c.findtext("credit-words") for c in root.findall("credit")}
+    assert credits.get("subtitle") == "Wide centered subtitle\nParoles line 1\nParoles line 2"
+    assert "lyricist" not in credits
+    assert credits.get("composer") == "Composer"
 
     # Standalone "1." / "2." must not become stray <direction><words>
     root2 = ET.fromstring(SAMPLE_XML)

@@ -180,3 +180,59 @@ def sync_part_barlines(parts: list[ET.Element]) -> int:
                         _set_ending(ms[m_idx], loc, src_end.get("number", "1"), src_end.get("type", "stop"))
                         synced += 1
     return synced
+
+
+def _scan_measure_dynamics(measure_el: ET.Element) -> tuple[list[tuple[int, str]], list[tuple[int, ET.Element]]]:
+    cur = 0
+    dyns: list[tuple[int, str]] = []
+    anchors: list[tuple[int, ET.Element]] = []
+    for child in measure_el:
+        if child.tag == "direction" and (dyn_el := child.find("./direction-type/dynamics")) is not None:
+            for sub in dyn_el:
+                dyns.append((cur, sub.tag))
+                break
+        elif child.tag == "note" and child.find("chord") is None:
+            anchors.append((cur, child))
+            cur += int(child.findtext("duration") or 0)
+        elif child.tag == "backup":
+            cur = max(0, cur - int(child.findtext("duration") or 0))
+        elif child.tag == "forward":
+            cur += int(child.findtext("duration") or 0)
+    return dyns, anchors
+
+
+def propagate_shared_dynamics(parts: list[ET.Element], instrumental_parts: set[int]) -> int:
+    """Copy missing vocal dynamics across choir parts as hidden playback markings (print-object='no')."""
+    vocal_idxs = [i for i in range(len(parts)) if i not in instrumental_parts]
+    if len(vocal_idxs) < 2:
+        return 0
+    vocal_ms = [parts[i].findall("measure") for i in vocal_idxs]
+    divs = [1] * len(vocal_idxs)
+    count = min(len(ms) for ms in vocal_ms)
+    added = 0
+    for m_idx in range(count):
+        states: list[tuple[list[tuple[int, str]], list[tuple[int, ET.Element]]]] = []
+        for vi, ms in enumerate(vocal_ms):
+            if (d_txt := ms[m_idx].findtext("./attributes/divisions")) is not None and d_txt.isdigit():
+                divs[vi] = max(1, int(d_txt))
+            states.append(_scan_measure_dynamics(ms[m_idx]))
+        for src_vi, (src_dyns, _) in enumerate(states):
+            for pos, dyn_tag in src_dyns:
+                for dst_vi, (dst_dyns, dst_anchors) in enumerate(states):
+                    if dst_vi == src_vi or any(abs(ep - pos) < divs[dst_vi] for ep, _ in dst_dyns):
+                        continue
+                    d_el = ET.Element("direction", placement="below")
+                    dyn_el = ET.SubElement(ET.SubElement(d_el, "direction-type"), "dynamics")
+                    dyn_el.set("print-object", "no")
+                    ET.SubElement(dyn_el, dyn_tag)
+                    m_el = vocal_ms[dst_vi][m_idx]
+                    target = next((n for np, n in dst_anchors if np >= pos), None)
+                    if target is not None:
+                        m_el.insert(list(m_el).index(target), d_el)
+                    elif dst_anchors:
+                        m_el.insert(list(m_el).index(dst_anchors[-1][1]) + 1, d_el)
+                    else:
+                        m_el.append(d_el)
+                    dst_dyns.append((pos, dyn_tag))
+                    added += 1
+    return added

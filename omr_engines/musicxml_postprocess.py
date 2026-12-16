@@ -10,9 +10,11 @@ import re
 from typing import Any
 import xml.etree.ElementTree as ET
 
+from omr_engines.musicxml_credits import strip_forced_breaks
 from omr_engines.score_verifier import verify_and_repair_score
 from omr_engines.spatial_reconciler import reconcile_text_into_musicxml
 from omr_engines.text_ocr import extract_text_boxes
+from omr_engines.voice_sanitizer import sanitize_measure_voices
 
 
 @dataclass(frozen=True)
@@ -213,9 +215,11 @@ def run_hybrid_postprocess(
     vocab = extract_pdf_vocabulary(source_input) if source_input is not None else set()
     hyphens, typos = refine_lyrics_in_tree(root, vocab, exact_only=has_pdf_lyrics) if (refine_lyrics and vocab) else (0, 0)
     removed = strip_stray_articulations(root) if strip_articulations else 0
+    breaks_stripped = strip_forced_breaks(root)
+    sanitized = sanitize_measure_voices(root)
     ver = verify_and_repair_score(root, vocabulary=vocab, mark_uncertain=mark_uncertain, skip_lexical=has_pdf_lyrics)
 
-    if any([lyrics_inj, dirs_inj, credits_inj, harm_inj, inst_inj, hyphens, typos, removed, ver.lyric_adjustments, ver.lexical_fixes, ver.uncertain_marks]):
+    if any([lyrics_inj, dirs_inj, credits_inj, harm_inj, inst_inj, hyphens, typos, removed, breaks_stripped, sanitized, ver.lyric_adjustments, ver.lexical_fixes, ver.uncertain_marks]):
         tree.write(musicxml_path, encoding="utf-8", xml_declaration=True)
 
     return PostProcessReport(

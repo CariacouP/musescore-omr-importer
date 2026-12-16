@@ -452,4 +452,138 @@ def test_volta_detection_and_cross_part_barline_sync() -> None:
         assert ms[2].find("./barline[@location='left']/repeat").attrib == {"direction": "forward"}
 
 
+def test_propagate_shared_dynamics_between_vocal_parts_only() -> None:
+    from omr_engines.barline_sync import propagate_shared_dynamics
+
+    xml = """<score-partwise version="4.0">
+      <part id="P1">
+        <measure number="1"><attributes><divisions>2</divisions></attributes>
+          <note><voice>1</voice><duration>4</duration></note></measure>
+        <measure number="2">
+          <direction><direction-type><dynamics><f/></dynamics></direction-type></direction>
+          <note><voice>1</voice><duration>4</duration></note></measure>
+      </part>
+      <part id="P2">
+        <measure number="1"><attributes><divisions>2</divisions></attributes>
+          <direction><direction-type><dynamics><pp/></dynamics></direction-type></direction>
+          <note><voice>1</voice><duration>4</duration></note></measure>
+        <measure number="2">
+          <direction><direction-type><dynamics><p/></dynamics></direction-type></direction>
+          <note><voice>1</voice><duration>4</duration></note></measure>
+      </part>
+      <part id="P3">
+        <measure number="1"><attributes><divisions>2</divisions></attributes>
+          <direction><direction-type><dynamics><mf/></dynamics></direction-type></direction>
+          <note><voice>1</voice><duration>4</duration></note></measure>
+        <measure number="2"><note><voice>1</voice><duration>4</duration></note></measure>
+      </part>
+    </score-partwise>"""
+    root = ET.fromstring(xml)
+    parts = root.findall("part")
+    assert propagate_shared_dynamics(parts, instrumental_parts={2}) == 1
+    p1_m1_dyn = parts[0].find("./measure[1]/direction/direction-type/dynamics")
+    assert p1_m1_dyn is not None and p1_m1_dyn.get("print-object") == "no"
+    assert p1_m1_dyn.find("pp") is not None
+    assert [el.tag for el in parts[0].findall("./measure[2]/direction/direction-type/dynamics/*")] == ["f"]
+    assert [el.tag for el in parts[1].findall("./measure[2]/direction/direction-type/dynamics/*")] == ["p"]
+    assert parts[2].findall("./measure[2]/direction") == []
+
+
+def test_voice_sanitizer_removes_spurious_rests_forwards_and_clips_overflow() -> None:
+    from omr_engines.voice_sanitizer import sanitize_measure_voices
+
+    xml = """<score-partwise version="4.0"><part id="P1">
+      <measure number="1">
+        <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+        <note><pitch><step>C</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note>
+        <backup><duration>8</duration></backup>
+        <note><rest/><duration>4</duration><voice>2</voice></note>
+        <forward><duration>4</duration></forward>
+      </measure>
+      <measure number="2">
+        <note><pitch><step>D</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note>
+        <note><rest/><duration>2</duration><voice>1</voice></note>
+        <forward><duration>2</duration></forward>
+      </measure>
+      <measure number="3">
+        <note><pitch><step>E</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice><type>whole</type></note>
+        <backup><duration>10</duration></backup>
+        <note><pitch><step>C</step><octave>4</octave></pitch><duration>6</duration><voice>2</voice><type>half</type><dot/></note>
+        <note><pitch><step>G</step><octave>3</octave></pitch><duration>4</duration><voice>2</voice><type>half</type></note>
+      </measure>
+      <measure number="4">
+        <note><pitch><step>F</step><octave>5</octave></pitch><duration>6</duration><voice>1</voice><type>half</type><dot/></note>
+        <forward><duration>2</duration></forward>
+        <note><pitch><step>E</step><octave>5</octave></pitch><duration>1</duration><voice>1</voice><type>eighth</type></note>
+        <note><pitch><step>D</step><octave>5</octave></pitch><duration>1</duration><voice>1</voice><type>eighth</type></note>
+      </measure>
+    </part></score-partwise>"""
+    root = ET.fromstring(xml)
+    assert sanitize_measure_voices(root) >= 4
+    m1, m2, m3, m4 = root.findall("./part/measure")
+    assert [n.findtext("voice") for n in m1.findall("note")] == ["1"]
+    assert m1.findall("backup") == []
+    assert m2.findall("forward") == []
+    assert [n for n in m2.findall("note") if n.find("rest") is not None] == []
+    v2_notes = [n for n in m3.findall("note") if n.findtext("voice") == "2"]
+    assert sum(int(n.findtext("duration") or 0) for n in v2_notes) == 8
+    assert v2_notes[-1].findtext("type") == "quarter"
+    assert m3.findtext("./backup/duration") == "8"
+    assert m4.findall("forward") == []
+    assert sum(int(n.findtext("duration") or 0) for n in m4.findall("note")) == 8
+
+
+def test_header_credits_title_height_priority_and_no_forced_breaks() -> None:
+    from omr_engines.musicxml_credits import inject_header_credits
+
+    xml = """<score-partwise version="4.0">
+      <part-list><score-part id="P1"><part-name>Voice</part-name></score-part></part-list>
+      <part id="P1">
+        <measure number="1"><note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><!-- imgpos: 400, 500 --></note></measure>
+        <measure number="2"><print new-system="yes"/><note><pitch><step>D</step><octave>5</octave></pitch><duration>4</duration><!-- imgpos: 400, 900 --></note></measure>
+      </part>
+    </score-partwise>"""
+    root = ET.fromstring(xml)
+    para_boxes = [
+        TextBox("Sub-collection", 1050.0, 40.0, 1430.0, 60.0, 1.0, "pdf"),
+        TextBox("Grand Title", 950.0, 100.0, 1550.0, 165.0, 1.0, "pdf"),
+        TextBox("Wide description line 1", 300.0, 185.0, 1500.0, 210.0, 1.0, "pdf"),
+        TextBox("Narrow wrapped line 2", 300.0, 220.0, 700.0, 245.0, 1.0, "pdf"),
+        TextBox("Musique: Paul", 1850.0, 230.0, 2250.0, 255.0, 1.0, "pdf"),
+    ]
+    inject_header_credits(root, para_boxes, 2480, 3509, (1400.0, 1980.0))
+    assert root.findtext("./work/work-title") == "Grand Title"
+    credits = {c.findtext("credit-type"): c.findtext("credit-words") for c in root.findall("credit")}
+    assert credits["title"] == "Grand Title"
+    assert credits["subtitle"] == "Sub-collection\nWide description line 1\nNarrow wrapped line 2"
+    assert "lyricist" not in credits
+    assert credits["composer"] == "Musique: Paul"
+
+    root_lr = ET.fromstring(xml)
+    lr_boxes = [
+        TextBox("Grand Title", 950.0, 100.0, 1550.0, 165.0, 1.0, "pdf"),
+        TextBox("Texte: Jean", 250.0, 230.0, 550.0, 255.0, 1.0, "pdf"),
+        TextBox("Musique: Paul", 1850.0, 230.0, 2250.0, 255.0, 1.0, "pdf"),
+    ]
+    inject_header_credits(root_lr, lr_boxes, 2480, 3509, (1400.0, 1980.0))
+    lr_credits = {c.findtext("credit-type"): c.findtext("credit-words") for c in root_lr.findall("credit")}
+    assert lr_credits["lyricist"] == "Texte: Jean"
+    assert lr_credits["composer"] == "Musique: Paul"
+    creators = {c.get("type"): c.text for c in root_lr.findall("./identification/creator")}
+    assert creators == {"lyricist": "Texte: Jean", "composer": "Musique: Paul"}
+
+    geom = PageGeometry(
+        0, 2480, 3509,
+        (StaffBox(0, 0, 0, 250.0, 2200.0, 460.0, 540.0, 14.0), StaffBox(0, 0, 1, 250.0, 2200.0, 860.0, 940.0, 14.0)),
+        (MeasureBox(0, 0, 0, 250.0, 1000.0, 460.0, 540.0), MeasureBox(0, 1, 1, 250.0, 1000.0, 860.0, 940.0)),
+        (), (2,),
+    )
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root2 = ET.parse(__import__("io").StringIO(xml), parser=parser).getroot()
+    reconcile_text_into_musicxml(root2, [geom], [para_boxes])
+    assert root2.findall(".//print") == []
+
+
+
+
 

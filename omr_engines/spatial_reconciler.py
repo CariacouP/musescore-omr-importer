@@ -6,16 +6,16 @@ from dataclasses import dataclass
 import re
 import xml.etree.ElementTree as ET
 
-from omr_engines.barline_sync import apply_volta_endings, detect_volta_markers, sync_part_barlines
+from omr_engines.barline_sync import apply_volta_endings, detect_volta_markers, propagate_shared_dynamics, sync_part_barlines
 from omr_engines.harmony_parser import clear_existing_dynamics, parse_chord_symbol, resolve_measure_by_imgpos
 from omr_engines.homr_geometry import MeasureBox, PageGeometry, StaffBox
 from omr_engines.lyric_aligner import align_lyrics_dp, cluster_verse_rows, write_lyric
 from omr_engines.musicxml_credits import (
     apply_page_defaults,
-    apply_system_breaks,
     group_text_lines,
     inject_footer_rights,
     inject_header_credits,
+    strip_forced_breaks,
 )
 from omr_engines.score_layout import (
     apply_instrument_labels,
@@ -74,6 +74,7 @@ def _classify_page_boxes(
             geom.page_index == 0 and geom.image_width > 0
             and box.cy < staffs[0].min_y - max(25.0, staffs[0].unit_size * 2.0)
             and box.cx > geom.image_width * 0.60
+            and not is_expression_marking(txt) and parse_chord_symbol(txt) is None
         )
         if (geom.page_index == 0 and box.cy < header_limit) or is_top_right:
             if any(ch.isalnum() for ch in txt) or txt in {",", ".", ":", ";", "-", "—", "–"}:
@@ -158,7 +159,6 @@ def reconcile_text_into_musicxml(
                   else max((m.measure_index + 1 for m in geom.measures if m.part_index == p_i), default=0))
             for p_i in range(len(parts))
         }
-        apply_system_breaks(parts[0], [s for s in geom.staffs if s.part_index == 0], offsets[0], p_counts[0], extract_note_imgpos, geom.page_index > 0)
         part0_page_ms = parts[0].findall("measure")[offsets[0] : offsets[0] + p_counts[0]]
         all_volta_markers.extend(detect_volta_markers(geom, boxes, part0_page_ms, offsets[0]))
         if any(b.source == "pdf" and is_dynamic_token(b.text) is not None for b in boxes):
@@ -213,4 +213,6 @@ def reconcile_text_into_musicxml(
             offsets[p_idx] += p_counts[p_idx]
     apply_volta_endings(parts, all_volta_markers)
     sync_part_barlines(parts)
+    propagate_shared_dynamics(parts, instrumental_parts)
+    strip_forced_breaks(root)
     return ReconciliationReport(lyr_cnt, dir_cnt, cred_cnt, harm_cnt, inst_cnt)
