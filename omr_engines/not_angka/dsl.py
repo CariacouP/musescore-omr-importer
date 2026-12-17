@@ -46,6 +46,7 @@ class ScoreDSL:
     lyrics_shared: Dict[int, List[List[LyricSyllable]]] = field(default_factory=dict)
     lyrics_by_voice: Dict[str, Dict[int, List[List[LyricSyllable]]]] = field(default_factory=dict)
     time_sigs_by_measure: Dict[int, str] = field(default_factory=dict)
+    keys_by_measure: Dict[int, str] = field(default_factory=dict)
     footer_verses: List[str] = field(default_factory=list)
 
 
@@ -309,8 +310,8 @@ def parse_lyric_tokens(raw_chunk: str) -> List[LyricSyllable]:
     s = re.sub(r"-\s+", "-", s)
 
     out: List[LyricSyllable] = []
-    for word in s.split():
-        if word == "-":
+    for word in re.split(r"[ \t]+", s):
+        if not word or word == "-":
             continue
         if word in ("~", "*"):
             out.append(LyricSyllable(skip=True))
@@ -376,7 +377,13 @@ def parse_dsl(text: str) -> ScoreDSL:
             system_start_measure = max((len(ms) for ms in score.measures_by_voice.values()), default=0)
             continue
 
-        # Header metadata (or inline Time: change inside a [System N] block)
+        # Header metadata (or inline Time: / Key: / Key@<offset>: change inside a [System N] block)
+        m_key_at = re.match(r"^Key@(\d+)\s*:\s*(.+)$", line, flags=re.IGNORECASE)
+        if m_key_at:
+            off = int(m_key_at.group(1))
+            score.keys_by_measure[system_start_measure + off] = m_key_at.group(2).strip()
+            continue
+
         m_hdr = re.match(r"^(Title|Subtitle|Composer|Lyricist|Key|Mode|Time|Tempo|VerseText)\s*:\s*(.*)$", line, flags=re.IGNORECASE)
         if m_hdr:
             k = m_hdr.group(1).lower()
@@ -390,7 +397,11 @@ def parse_dsl(text: str) -> ScoreDSL:
             elif k == "lyricist":
                 score.lyricist = v
             elif k == "key" and v:
-                score.key = v
+                cur_m = max((len(ms) for ms in score.measures_by_voice.values()), default=0)
+                if cur_m > 0:
+                    score.keys_by_measure[cur_m] = v
+                else:
+                    score.key = v
             elif k == "mode" and v:
                 score.mode = v.lower()
             elif k == "time" and v:
@@ -413,9 +424,12 @@ def parse_dsl(text: str) -> ScoreDSL:
             v_name = v_alias.get(raw_v, raw_v)
             body = m_voice.group(2).strip()
             measures_raw = _split_measures_raw(body) if "|" in body else [body]
+            v_list = score.measures_by_voice[v_name]
+            if len(v_list) < system_start_measure:
+                v_list.extend([] for _ in range(system_start_measure - len(v_list)))
             for m_str in measures_raw:
                 toks = tokenize_measure(m_str, next_group_id)
-                score.measures_by_voice[v_name].append(toks)
+                v_list.append(toks)
             continue
 
         # Lyric lines: L:, L1:, L2:, LS:, LA:, LT:, LB:, SAT:, AT:

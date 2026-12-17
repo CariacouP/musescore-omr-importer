@@ -583,13 +583,20 @@ def compile_dsl_to_musicxml(
     pickup_ticks = _detect_pickup_ticks(score.measures_by_voice, active_voices, time_sig)
     raw_measure_counts = {v: len(score.measures_by_voice[v]) for v in active_voices}
 
-    # Build per-measure time signature schedule (supports mid-piece changes like 3/4 -> 2/4)
+    # Build per-measure time signature and key signature schedules (supports mid-piece modulations)
     measure_time_sigs: List[TimeSignature] = []
     cur_ts = time_sig
     for m_idx in range(total_measures):
         if m_idx in score.time_sigs_by_measure:
             cur_ts = parse_time_signature(score.time_sigs_by_measure[m_idx])
         measure_time_sigs.append(cur_ts)
+
+    measure_keys: List[KeyInfo] = []
+    cur_key = key_info
+    for m_idx in range(total_measures):
+        if m_idx in score.keys_by_measure:
+            cur_key = parse_key_signature(score.keys_by_measure[m_idx], mode_override=score.mode)
+        measure_keys.append(cur_key)
 
     resolved_by_voice: Dict[str, List[List[ResolvedEvent]]] = {}
     for v in ("S", "A", "T", "B"):
@@ -751,15 +758,20 @@ def compile_dsl_to_musicxml(
                     m_attrs["implicit"] = "yes"
                 m_el = ET.SubElement(part_el, "measure", **m_attrs)
 
+                m_ts = measure_time_sigs[m_idx]
+                m_key = measure_keys[m_idx]
+                m_diatonic_alters = {
+                    step: alter for _deg, (step, alter, _semi) in DEGREE_SCALE_BY_FIFTHS[m_key.fifths].items()
+                }
                 if m_idx == 0:
                     attr_el = ET.SubElement(m_el, "attributes")
                     ET.SubElement(attr_el, "divisions").text = str(DIVISIONS)
                     key_el = ET.SubElement(attr_el, "key")
-                    ET.SubElement(key_el, "fifths").text = str(key_info.fifths)
-                    ET.SubElement(key_el, "mode").text = key_info.mode
+                    ET.SubElement(key_el, "fifths").text = str(m_key.fifths)
+                    ET.SubElement(key_el, "mode").text = m_key.mode
                     time_el = ET.SubElement(attr_el, "time")
-                    ET.SubElement(time_el, "beats").text = str(time_sig.beats)
-                    ET.SubElement(time_el, "beat-type").text = str(time_sig.beat_type)
+                    ET.SubElement(time_el, "beats").text = str(m_ts.beats)
+                    ET.SubElement(time_el, "beat-type").text = str(m_ts.beat_type)
                     clef_el = ET.SubElement(attr_el, "clef")
                     ET.SubElement(clef_el, "sign").text = clef_sign
                     ET.SubElement(clef_el, "line").text = clef_line
@@ -767,17 +779,30 @@ def compile_dsl_to_musicxml(
                         ET.SubElement(clef_el, "clef-octave-change").text = clef_oct
                     if pid == active_parts[0][0] and tempo_bpm is not None:
                         _append_tempo_direction(m_el, tempo_bpm)
+                else:
+                    key_changed = m_key.canonical_key != measure_keys[m_idx - 1].canonical_key
+                    ts_changed = m_ts.canonical != measure_time_sigs[m_idx - 1].canonical
+                    if key_changed or ts_changed:
+                        attr_el = ET.SubElement(m_el, "attributes")
+                        if key_changed:
+                            key_el = ET.SubElement(attr_el, "key")
+                            ET.SubElement(key_el, "fifths").text = str(m_key.fifths)
+                            ET.SubElement(key_el, "mode").text = m_key.mode
+                        if ts_changed:
+                            time_el = ET.SubElement(attr_el, "time")
+                            ET.SubElement(time_el, "beats").text = str(m_ts.beats)
+                            ET.SubElement(time_el, "beat-type").text = str(m_ts.beat_type)
 
                 acc_state: Dict[Tuple[str, int], int] = {}
                 slices = _events_to_slices(
                     resolved_by_voice[v_name][m_idx],
-                    key_info,
+                    m_key,
                     v_name,
-                    time_sig,
+                    m_ts,
                     tb_octave_shift,
                 )
                 for sl in slices:
-                    _append_note_element(m_el, sl, "1", None, None, acc_state, key_diatonic_alters)
+                    _append_note_element(m_el, sl, "1", None, None, acc_state, m_diatonic_alters)
 
                 if m_idx == total_measures - 1:
                     bl_el = ET.SubElement(m_el, "barline", location="right")
@@ -817,12 +842,16 @@ def compile_dsl_to_musicxml(
                 m_el = ET.SubElement(part_el, "measure", **m_attrs)
 
                 m_ts = measure_time_sigs[m_idx]
+                m_key = measure_keys[m_idx]
+                m_diatonic_alters = {
+                    step: alter for _deg, (step, alter, _semi) in DEGREE_SCALE_BY_FIFTHS[m_key.fifths].items()
+                }
                 if m_idx == 0:
                     attr_el = ET.SubElement(m_el, "attributes")
                     ET.SubElement(attr_el, "divisions").text = str(DIVISIONS)
                     key_el = ET.SubElement(attr_el, "key")
-                    ET.SubElement(key_el, "fifths").text = str(key_info.fifths)
-                    ET.SubElement(key_el, "mode").text = key_info.mode
+                    ET.SubElement(key_el, "fifths").text = str(m_key.fifths)
+                    ET.SubElement(key_el, "mode").text = m_key.mode
                     time_el = ET.SubElement(attr_el, "time")
                     ET.SubElement(time_el, "beats").text = str(m_ts.beats)
                     ET.SubElement(time_el, "beat-type").text = str(m_ts.beat_type)
@@ -831,19 +860,28 @@ def compile_dsl_to_musicxml(
                     ET.SubElement(clef_el, "line").text = clef_line
                     if group_idx == 0 and tempo_bpm is not None:
                         _append_tempo_direction(m_el, tempo_bpm)
-                elif m_ts.canonical != measure_time_sigs[m_idx - 1].canonical:
-                    attr_el = ET.SubElement(m_el, "attributes")
-                    time_el = ET.SubElement(attr_el, "time")
-                    ET.SubElement(time_el, "beats").text = str(m_ts.beats)
-                    ET.SubElement(time_el, "beat-type").text = str(m_ts.beat_type)
+                else:
+                    key_changed = m_key.canonical_key != measure_keys[m_idx - 1].canonical_key
+                    ts_changed = m_ts.canonical != measure_time_sigs[m_idx - 1].canonical
+                    if key_changed or ts_changed:
+                        attr_el = ET.SubElement(m_el, "attributes")
+                        if key_changed:
+                            key_el = ET.SubElement(attr_el, "key")
+                            ET.SubElement(key_el, "fifths").text = str(m_key.fifths)
+                            ET.SubElement(key_el, "mode").text = m_key.mode
+                        if ts_changed:
+                            time_el = ET.SubElement(attr_el, "time")
+                            ET.SubElement(time_el, "beats").text = str(m_ts.beats)
+                            ET.SubElement(time_el, "beat-type").text = str(m_ts.beat_type)
 
                 acc_state: Dict[Tuple[str, int], int] = {}
                 measure_dur = pickup_ticks if (m_idx == 0 and pickup_ticks is not None) else m_ts.measure_ticks
-                # Omit voice 2 (A/B) in trailing unison measures where only voice 1 (S/T) was present
+                # Omit voice 2 (A/B) in solo/unison measures where only voice 1 (S/T) has content
                 active_in_meas = [
                     (vn, vnum, vstem)
                     for (vn, vnum, vstem) in voices_in_part
-                    if (vnum == "1") or (m_idx < raw_measure_counts.get(vn, 0))
+                    if (vnum == "1")
+                    or (m_idx < raw_measure_counts.get(vn, 0) and bool(score.measures_by_voice[vn][m_idx]))
                 ]
                 stem_override = len(active_in_meas) > 1
 
@@ -861,7 +899,7 @@ def compile_dsl_to_musicxml(
                         ET.SubElement(bk_el, "duration").text = str(measure_dur)
                     slices = _events_to_slices(
                         resolved_by_voice[v_name][m_idx],
-                        key_info,
+                        m_key,
                         v_name,
                         m_ts,
                         tb_octave_shift,
@@ -875,7 +913,7 @@ def compile_dsl_to_musicxml(
                             None,
                             v_stem if stem_override else None,
                             acc_state,
-                            key_diatonic_alters,
+                            m_diatonic_alters,
                             lyric_placement=l_place,
                         )
 

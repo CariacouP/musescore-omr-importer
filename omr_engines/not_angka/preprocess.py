@@ -235,9 +235,26 @@ def _is_text_like_band(band_bin: np.ndarray) -> bool:
 
 
 def _find_ink_bands(binary_inv: np.ndarray, min_row_density: float = 0.008, merge_gap: int = 4) -> List[Tuple[int, int]]:
-    """Find horizontal [y_start, y_end] bands containing dark ink pixels, ignoring thin ChoirStaff bracket."""
+    """Find horizontal [y_start, y_end] bands containing dark ink pixels, ignoring tall brackets and barlines."""
     h, w = binary_inv.shape
-    row_counts = np.count_nonzero(binary_inv > 0, axis=1)
+    proj_bin = binary_inv
+    if h >= 250:
+        # Remove tall thin vertical strokes (ChoirStaff brackets and barlines) so they never bridge
+        # voice bands with dynamics, beams, or lyrics during horizontal projection.
+        v_min_h = max(52, int(h * 0.015))
+        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_min_h))
+        v_lines = cv2.morphologyEx(binary_inv, cv2.MORPH_OPEN, v_kernel)
+        if np.any(v_lines):
+            nl, labels, stats, _ = cv2.connectedComponentsWithStats(v_lines)
+            thin_v = np.zeros_like(binary_inv)
+            for k in range(1, nl):
+                if int(stats[k][2]) <= 10 and int(stats[k][3]) >= v_min_h:
+                    thin_v[labels == k] = 255
+            if np.any(thin_v):
+                thin_v = cv2.dilate(thin_v, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)))
+                proj_bin = cv2.subtract(binary_inv, thin_v)
+
+    row_counts = np.count_nonzero(proj_bin > 0, axis=1)
     thresh = max(12, int(w * min_row_density))
     active = row_counts >= thresh
 
@@ -273,8 +290,8 @@ def _detect_barlines_in_band(band_bin: np.ndarray) -> List[int]:
     if bh < 14 or bw < 20:
         return []
 
-    # A barline is an isolated tall vertical stroke (>= 18px and >= 48% of band height)
-    v_len = max(18, int(bh * 0.48))
+    # A barline is an isolated tall vertical stroke (>= 28px and >= 72% of band height; rejects 22-26px lyric 'i'/'l')
+    v_len = max(28, int(bh * 0.72))
     v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
     vert = cv2.morphologyEx(band_bin, cv2.MORPH_OPEN, v_kernel)
 
@@ -472,7 +489,7 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
     clean_gray = gray_img.copy()
     clean_gray[stripped_mask > 0] = 255
 
-    bands = _find_ink_bands(binary_inv, min_row_density=0.008, merge_gap=max(3, int(h * 0.002)))
+    bands = _find_ink_bands(binary_inv, min_row_density=0.008, merge_gap=3)
     if not bands:
         return PageLayout(page_index=page_index, image=gray_img, header_crop=clean_gray, systems=[])
 
@@ -491,8 +508,24 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
     if not music_band_indices:
         return PageLayout(page_index=page_index, image=gray_img, header_crop=clean_gray, systems=[])
 
-    first_music_y = bands[music_band_indices[0]][0]
-    header_y_end = max(10, min(h, first_music_y - 4))
+    pad_top = max(12, int(h * 0.008))
+    pad_bot = max(14, int(h * 0.010))
+
+    # Walk above the first music band to include thin beam/octave-dot rows before splitting header vs System 1
+    first_sys_start_band = music_band_indices[0]
+    while first_sys_start_band > 0:
+        prev_s, prev_e = bands[first_sys_start_band - 1]
+        gap_above = bands[first_sys_start_band][0] - prev_e
+        is_divider = any(prev_s <= dy <= prev_e for dy in h_divider_ys)
+        if not is_divider and gap_above <= max(24, int(h * 0.014)) and (prev_e - prev_s) <= 12:
+            first_sys_start_band -= 1
+        else:
+            break
+
+    first_sys_y = bands[first_sys_start_band][0] - pad_top
+    if first_sys_start_band > 0:
+        first_sys_y = max(bands[first_sys_start_band - 1][1] + 2, first_sys_y)
+    header_y_end = max(10, min(h, first_sys_y))
     header_crop = clean_gray[0:header_y_end, :]
 
     # Group music bands into systems using K-aligned gaps or 4-voice clustering.
@@ -519,23 +552,54 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
         y_prev_end = bands[prev_idx][1]
         y_cur_start = bands[idx][0]
         gap = y_cur_start - y_prev_end
-        # Hard system break if a full-width horizontal divider line or >= 2 stacked lyric rows sit between them
+        # Hard system break if a full-width horizontal divider line or >= 2 tightly-stacked lyric verses sit between them
         has_divider = any(y_prev_end <= dy <= y_cur_start for dy in h_divider_ys)
-        intervening_text_rows = sum(
-            1
-            for b_i in range(prev_idx + 1, idx)
-            if 16 <= (bands[b_i][1] - bands[b_i][0]) <= 60 and _is_text_like_band(binary_inv[bands[b_i][0]:bands[b_i][1], :])
+        wide_text_bands: List[Tuple[int, int]] = []
+        for b_i in range(prev_idx + 1, idx):
+            by0, by1 = bands[b_i]
+            if not (16 <= (by1 - by0) <= 60):
+                continue
+            sub_b = binary_inv[by0:by1, :]
+            if not _is_text_like_band(sub_b):
+                continue
+            # Ignore narrow dynamic/tempo markings (mp, mf, rit..) and sparse hairpins (<, >);
+            # only count wide lyric rows (>= 35% page width AND >= 12 letter-sized components).
+            col_ink = np.flatnonzero(np.any(sub_b > 0, axis=0))
+            if col_ink.size >= 2 and (int(col_ink[-1]) - int(col_ink[0])) >= int(w * 0.35):
+                nl_b, _lb, st_b, _cb = cv2.connectedComponentsWithStats(sub_b)
+                n_letters = sum(
+                    1
+                    for k in range(1, nl_b)
+                    if 8 <= int(st_b[k][3]) <= 48 and 3 <= int(st_b[k][2]) <= 45
+                )
+                if n_letters >= 12:
+                    wide_text_bands.append((by0, by1))
+        has_stacked_verses = any(
+            (wide_text_bands[k + 1][0] - wide_text_bands[k][1]) <= max(28, int(h * 0.010))
+            for k in range(len(wide_text_bands) - 1)
         )
-        # Belongs to the same system if no divider/multi-verse break, barlines vertically align, and cluster < 4
+        # If a continuous vertical ChoirStaff bracket in the left margin joins prev_idx and idx,
+        # they belong to the same choral system regardless of intervening expression/crescendo rows.
+        bracket_strip = binary_inv[y_prev_end:y_cur_start, 0 : max(20, int(w * 0.16))]
+        if bracket_strip.size > 0 and bracket_strip.shape[0] >= 10:
+            col_cov = np.mean(bracket_strip > 0, axis=0)
+            has_left_bracket = float(np.max(col_cov)) >= 0.85
+        else:
+            has_left_bracket = False
+        # Belongs to the same system if no divider/multi-verse break, within intra-system gap, barlines align, and cluster < 4
         same_bars = _bars_match(band_bars[prev_idx], band_bars[idx])
-        if not has_divider and intervening_text_rows < 2 and len(prev_cluster) < 4 and (same_bars or gap <= h * 0.035):
+        if (
+            not has_divider
+            and (has_left_bracket or not has_stacked_verses)
+            and len(prev_cluster) < 4
+            and gap <= int(h * 0.068)
+            and (same_bars or gap <= h * 0.035)
+        ):
             prev_cluster.append(idx)
         else:
             sys_clusters.append([idx])
 
     systems: List[SystemCrop] = []
-    pad_top = max(12, int(h * 0.008))
-    pad_bot = max(14, int(h * 0.010))
     prev_sys_end_band = -1
     prev_y_end = header_y_end
 
@@ -549,7 +613,7 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
             if prev_e <= header_y_end:
                 break
             gap_above = bands[start_band][0] - prev_e
-            if gap_above <= max(18, int(h * 0.012)) and (prev_e - prev_s) <= 10:
+            if gap_above <= max(24, int(h * 0.014)) and (prev_e - prev_s) <= 16:
                 start_band -= 1
             else:
                 break

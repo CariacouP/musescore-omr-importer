@@ -172,7 +172,7 @@ def _detect_beam_intervals(
     beams: List[Tuple[int, int, int]] = []
     for idx in range(1, num_labels):
         x, y, cw, ch, _ = stats[idx]
-        if cw >= 12 and ch <= max(6, int(bh * 0.16)):
+        if 12 <= cw <= int(bw * 0.35) and ch <= max(6, int(bh * 0.16)):
             beams.append((int(x), int(x + cw), int(y + ch // 2)))
     beams.sort(key=lambda b: (b[0], b[2]))
     return beams
@@ -220,6 +220,62 @@ def _classify_slash_overlay(glyph_bin: np.ndarray, digit: int = 0) -> int:
         if neg_cov >= neg_thresh and neg_cov > pos_cov + 0.12:
             return -1
     return 0
+
+
+def _detect_raw_slash_direction(glyph_bin: np.ndarray) -> int:
+    """Detect whether an unrecognized wide glyph has a protruding '/' (+1) or '\\' (-1) diagonal slash."""
+    h, w = glyph_bin.shape[:2]
+    if h < 14 or w < 14:
+        return 0
+    q = max(2, min(h, w) // 4)
+    tr = np.any(glyph_bin[0:q, w - q : w] > 0)
+    bl = np.any(glyph_bin[h - q : h, 0:q] > 0)
+    tl = np.any(glyph_bin[0:q, 0:q] > 0)
+    br = np.any(glyph_bin[h - q : h, w - q : w] > 0)
+
+    def _cov(pos: bool) -> float:
+        steps = max(h, w)
+        hits = 0
+        for t in range(steps):
+            frac = t / float(max(1, steps - 1))
+            yy = int(round((1.0 - frac) * (h - 1))) if pos else int(round(frac * (h - 1)))
+            xx = int(round(frac * (w - 1)))
+            if np.any(glyph_bin[max(0, yy - 1) : min(h, yy + 2), max(0, xx - 1) : min(w, xx + 2)] > 0):
+                hits += 1
+        return hits / float(steps)
+
+    pos_cov = _cov(True) if (tr and bl) else 0.0
+    neg_cov = _cov(False) if (tl and br) else 0.0
+    if pos_cov >= 0.80 and pos_cov > neg_cov + 0.10:
+        return 1
+    if neg_cov >= 0.80 and neg_cov > pos_cov + 0.10:
+        return -1
+    return 0
+
+
+def _erase_diagonal_slash(crop_gray: np.ndarray, crop_bin: np.ndarray, direction: int) -> np.ndarray:
+    """Erase corner-to-corner '/' (+1) or '\\' (-1) slash while preserving vertical/horizontal digit strokes."""
+    h, w = crop_bin.shape[:2]
+    ys, xs = np.nonzero(crop_bin)
+    if xs.size == 0:
+        return crop_gray
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    line_mask = np.zeros_like(crop_bin)
+    if direction > 0:
+        cv2.line(line_mask, (x0, y1), (x1, y0), 255, thickness=4)
+    else:
+        cv2.line(line_mask, (x0, y0), (x1, y1), 255, thickness=4)
+    v_keep = cv2.morphologyEx(crop_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(5, (y1 - y0) // 4))))
+    h_keep = cv2.morphologyEx(crop_bin, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(5, (x1 - x0) // 4), 1)))
+    keep = cv2.bitwise_or(v_keep, h_keep)
+    erase = cv2.subtract(line_mask, keep)
+    out = crop_gray.copy()
+    out[erase > 0] = 255
+    rem_y, rem_x = np.nonzero(out < 180)
+    if rem_x.size > 10:
+        out = out[max(0, int(rem_y.min()) - 2) : min(h, int(rem_y.max()) + 3), max(0, int(rem_x.min()) - 2) : min(w, int(rem_x.max()) + 3)]
+    return out
 
 
 def _ocr_digits_batch(
@@ -314,7 +370,7 @@ def _extract_voice_row_measures(
     rapid_ocr: Any = None,
 ) -> Tuple[List[str], List[List[int]]]:
     """Extract measures for a single voice band using barlines, beam lines, dots, and Tesseract."""
-    ys = max(0, vb.y_start - 12)
+    ys = max(0, vb.y_start - 18)
     ye = min(crop_gray.shape[0], vb.y_end + 12)
     band_gray = crop_gray[ys:ye, :]
     band_bin = crop_bin[ys:ye, :]
@@ -344,7 +400,11 @@ def _extract_voice_row_measures(
     mid_y = float(np.median(digit_cy_list)) if digit_cy_list else (bh / 2.0)
 
     digit_top_est = max(0, int(mid_y - med_digit_h * 0.55))
-    beams = _detect_beam_intervals(band_bin, digit_top_est)
+    # Search slightly higher above vb.y_start for thin beams sitting 14..24px above digits
+    beam_ys = max(0, vb.y_start - 26)
+    beam_band_bin = crop_bin[beam_ys:ye, :]
+    beam_digit_top = digit_top_est + (ys - beam_ys)
+    beams = _detect_beam_intervals(beam_band_bin, beam_digit_top)
 
     hits: List[_GlyphHit] = []
     small_dots: List[Tuple[int, int, int, int]] = []  # (cx, cy, w, h)
@@ -387,13 +447,37 @@ def _extract_voice_row_measures(
     crops = [band_gray[y0:y1, x0:x1] for (_cx, _x, _y, _cw, _ch, x0, y0, x1, y1) in digit_cands]
     recognized = _ocr_digits_batch(tesseract_bin, crops, rapid_ocr=rapid_ocr)
 
-    for (cx, x, y, cw, ch, x0, y0, x1, y1), d_val in zip(digit_cands, recognized):
+    # Recover slashed accidental digits ('1/', '4/', '5/', '7\', '6\') that OCR misreads as 'X'/'A'
+    slash_retry_indices: List[int] = []
+    slash_retry_dirs: List[int] = []
+    slash_retry_crops: List[np.ndarray] = []
+    for idx_c, ((_cx, _x, _y, cw, ch, x0, y0, x1, y1), d_val) in enumerate(zip(digit_cands, recognized)):
+        if d_val is not None:
+            continue
+        if cw >= int(ch * 0.85):
+            s_dir = _detect_raw_slash_direction(band_bin[y0:y1, x0:x1])
+            if s_dir != 0:
+                slash_retry_indices.append(idx_c)
+                slash_retry_dirs.append(s_dir)
+                slash_retry_crops.append(_erase_diagonal_slash(band_gray[y0:y1, x0:x1], band_bin[y0:y1, x0:x1], s_dir))
+
+    recovered_alts: Dict[int, int] = {}
+    if slash_retry_crops:
+        retry_vals = _ocr_digits_batch(tesseract_bin, slash_retry_crops, rapid_ocr=rapid_ocr)
+        for idx_c, s_dir, r_val in zip(slash_retry_indices, slash_retry_dirs, retry_vals):
+            if r_val is not None and r_val != 0:
+                recognized[idx_c] = r_val
+                recovered_alts[idx_c] = s_dir
+
+    for idx_c, ((cx, x, y, cw, ch, x0, y0, x1, y1), d_val) in enumerate(zip(digit_cands, recognized)):
         if d_val is None:
             continue
         if d_val == 0:
             hits.append(_GlyphHit(cx, x, x + cw, y, y + ch, kind="rest"))
         else:
-            alt = _classify_slash_overlay(band_bin[y0:y1, x0:x1], digit=d_val)
+            alt = recovered_alts.get(idx_c)
+            if alt is None:
+                alt = _classify_slash_overlay(band_bin[y0:y1, x0:x1], digit=d_val)
             hits.append(_GlyphHit(cx, x, x + cw, y, y + ch, kind="note", digit=d_val, alt=alt))
 
     # Filter out vertically stacked repeat-barline colons (':') sitting within 32px of a barline
@@ -489,13 +573,15 @@ def _extract_voice_row_measures(
 
 
 def _clean_lyric_token(tok: str) -> str:
-    """Fix common OCR digit-for-letter confusions inside lyric words (e.g. 'b1s' -> 'bis')."""
+    """Fix common OCR digit-for-letter confusions inside lyric words (e.g. 'b1s' -> 'bis', 'V1' -> 'vi')."""
     s = tok.strip()
     if not s:
         return ""
-    if re.search(r"[a-zà-ÿ]", s) and not re.match(r"^\d+[-.)]", s):
+    if re.search(r"[A-Za-zÀ-ÿ]", s) and not re.match(r"^\d+[-.)]", s):
         s = re.sub(r"(?<=[A-Za-zÀ-ÿ])1(?=[A-Za-zÀ-ÿ])", "i", s)
         s = re.sub(r"(?<=[A-Za-zÀ-ÿ])0(?=[A-Za-zÀ-ÿ])", "o", s)
+        if re.fullmatch(r"[A-Za-zÀ-ÿ]1", s):
+            s = s[0].lower() + "i"
     return s
 
 
@@ -570,6 +656,15 @@ def _align_measure_lyrics_to_notes(
 
     if not raw_units:
         return ""
+
+    # Merge leading verse-number prefix ("1", "2", "1.", "2.", "1&2") into the following syllable
+    # using a non-breaking space so it does not steal Note 1 and shift all lyrics in the measure.
+    if len(raw_units) >= 2 and re.fullmatch(r"[1-9](?:&[1-9])?[.)-]?", raw_units[0][2]):
+        xl0, _xr0, v_pref, _h0 = raw_units[0]
+        xl1, xr1, next_txt, h1 = raw_units[1]
+        v_clean = v_pref.rstrip("-")
+        raw_units[1] = (xl0, xr1, f"{v_clean}\u00a0{next_txt}", h1)
+        raw_units = raw_units[1:]
 
     # Split hyphenated words into syllable units distributed across their bounding box
     syl_units: List[Tuple[float, str]] = []  # (cx, formatted_text)
@@ -885,15 +980,29 @@ def _prepare_system_voices_and_bars(
                 if gx1 > max_label_x:
                     max_label_x = gx1
 
-        # Check for trailing ':' right after the label (e.g. "S/A : 3 5", "T : 0 0")
+        # Check for trailing ':' right after the label (e.g. "S/A : 3 5", "T : 0 0"), stopping before the first note
         if max_label_x > 0:
+            scan_x_end = min(w, max_label_x + 120)
             colon_x_end = min(int(w * 0.13), max_label_x + 70)
+            # Find the leftmost full digit-sized component across all voices so sliced digits never mimic ':'
+            global_note_limit = colon_x_end - max_label_x
             for vb in voice_bands:
                 y0 = max(0, vb.y_start - 4)
                 y1 = min(h, vb.y_end + 4)
-                sub = crop_bin[y0:y1, max_label_x:colon_x_end]
+                full_sub = crop_bin[y0:y1, max_label_x:scan_x_end]
+                nl_f, _lf, st_f, _cf = cv2.connectedComponentsWithStats(full_sub)
+                for k in range(1, nl_f):
+                    if int(st_f[k][3]) >= 14 and int(st_f[k][2]) >= 5:
+                        global_note_limit = min(global_note_limit, int(st_f[k][0]))
+
+            colon_right = max_label_x
+            for vb in voice_bands:
+                y0 = max(0, vb.y_start - 4)
+                y1 = min(h, vb.y_end + 4)
+                sub = crop_bin[y0:y1, max_label_x : max_label_x + max(0, global_note_limit)]
+                if sub.size == 0:
+                    continue
                 nl, _l, stats, _c = cv2.connectedComponentsWithStats(sub)
-                # Find vertical colon pair (2 small dots with same X)
                 dots = [
                     (int(stats[k][0]), int(stats[k][1]), int(stats[k][2]), int(stats[k][3]))
                     for k in range(1, nl)
@@ -903,8 +1012,9 @@ def _prepare_system_voices_and_bars(
                     for bx_d, by_d, _bw, _bh in dots[i_a + 1 :]:
                         if abs(ax - bx_d) <= 4 and 4 <= abs(ay - by_d) <= 22:
                             cand_r = max_label_x + ax + aw
-                            if cand_r > max_label_x:
-                                max_label_x = cand_r
+                            if cand_r > colon_right:
+                                colon_right = cand_r
+            max_label_x = colon_right
 
         # Apply detected labels if at least 2 distinct valid labels were read in S < A < T < B order
         order = {"S": 0, "A": 1, "T": 2, "B": 3}
@@ -941,6 +1051,28 @@ def _prepare_system_voices_and_bars(
         if has_pre_notes:
             ref_bars = [x_open] + ref_bars
 
+    # 2b. Append synthetic closing barline when trailing measure has no closing '|'
+    # Skip 24px past ref_bars[-1] so the second stroke of a double barline '||' is never mistaken for a note
+    if ref_bars and (w - ref_bars[-1]) >= max(100, int(w * 0.06)):
+        has_post_notes = False
+        for vb in voice_bands:
+            y0 = max(0, vb.y_start - 6)
+            y1 = min(h, vb.y_end + 6)
+            post_strip = crop_bin[y0:y1, min(w - 1, ref_bars[-1] + 24) : w]
+            if post_strip.size == 0:
+                continue
+            nl, _l, stats, _c = cv2.connectedComponentsWithStats(post_strip)
+            if any(
+                12 <= int(stats[k][3]) <= 60
+                and 4 <= int(stats[k][2]) <= 45
+                and not (int(stats[k][2]) <= 7 and int(stats[k][3]) >= 35)
+                for k in range(1, nl)
+            ):
+                has_post_notes = True
+                break
+        if has_post_notes:
+            ref_bars = ref_bars + [w - 1]
+
     # 3. Harmonize voice barlines so every voice in the system emits the same measure grid
     if ref_bars:
         for vb in voice_bands:
@@ -951,6 +1083,66 @@ def _prepare_system_voices_and_bars(
                 vb.barline_xs = [x_open] + vb_bars
 
     return ref_bars
+
+
+def _detect_mid_score_key_changes(
+    page_img: np.ndarray,
+    strip_y0: int,
+    strip_y1: int,
+    ref_bars: List[int],
+    rapid_ocr: Any,
+) -> List[Tuple[int, str]]:
+    """Detect mid-score key changes (e.g. '1=G', 'Do = Bes') above a system; return [(meas_offset, '1 = G'), ...]."""
+    if rapid_ocr is None or page_img is None or strip_y1 - strip_y0 < 24:
+        return []
+    ph, pw = page_img.shape[:2]
+    y0 = max(0, min(ph, strip_y0))
+    y1 = max(y0, min(ph, strip_y1))
+    if y1 - y0 < 24:
+        return []
+    strip = page_img[y0:y1, :]
+    if int(np.count_nonzero(strip < 160)) < 40:
+        return []
+    try:
+        res = rapid_ocr(strip, use_det=True, use_cls=False, use_rec=True)
+    except Exception:
+        return []
+    boxes = getattr(res, "boxes", None)
+    txts = getattr(res, "txts", None)
+    if boxes is None or txts is None:
+        return []
+
+    key_pat = re.compile(r"(?:^|[\s(\[])(?:1|Do|do)\s*=\s*([A-Ga-g](?:es|is|b|#)?)\b")
+    found: List[Tuple[int, str]] = []
+    # Valid measure intervals (matching _extract_voice_row_measures skip of < 12px)
+    intervals: List[Tuple[int, int]] = []
+    for i in range(len(ref_bars) - 1):
+        if (ref_bars[i + 1] - ref_bars[i]) >= 12:
+            intervals.append((ref_bars[i], ref_bars[i + 1]))
+
+    for box, txt in zip(boxes, txts):
+        s = str(txt).strip()
+        m = key_pat.search(s)
+        if not m:
+            continue
+        raw_tonic = m.group(1)
+        tonic = raw_tonic[0].upper() + raw_tonic[1:].lower()
+        xs = [float(pt[0]) for pt in box]
+        cx = 0.5 * (min(xs) + max(xs))
+        m_off = 0
+        if intervals and cx > intervals[0][0] + 180:
+            for idx, (bx0, bx1) in enumerate(intervals):
+                if cx <= bx1 + 40:
+                    m_off = idx
+                    break
+            else:
+                m_off = len(intervals) - 1
+        found.append((m_off, f"1 = {tonic}"))
+    # Deduplicate by m_off, keeping the last detected key at each offset
+    by_off: Dict[int, str] = {}
+    for off, kv in found:
+        by_off[off] = kv
+    return sorted(by_off.items())
 
 
 def scan_with_opencv(
@@ -1011,6 +1203,7 @@ def scan_with_opencv(
     inferred_beat_counts: List[float] = []
     system_blocks: List[Tuple[List[str], List[float]]] = []
     for page in page_layouts:
+        prev_sys_y_end = page.header_crop.shape[0] if (page.page_index == 0 and page.header_crop is not None) else 0
         for crop in page.systems:
             sys_counter += 1
             if status_cb:
@@ -1020,6 +1213,17 @@ def scan_with_opencv(
             sys_lines: List[str] = [f"[System {sys_counter}]"]
             sys_beats: List[float] = []
             ref_bars = _prepare_system_voices_and_bars(crop.image, crop_bin, crop.voice_bands, rapid_ocr=rapid_ocr)
+            if sys_counter > 1 and crop.voice_bands:
+                key_strip_y1 = crop.y_start + crop.voice_bands[0].y_start
+                key_changes = _detect_mid_score_key_changes(
+                    page.image, prev_sys_y_end, key_strip_y1, ref_bars, rapid_ocr
+                )
+                for m_off, kv in key_changes:
+                    if m_off == 0:
+                        sys_lines.append(f"Key: {kv}")
+                    else:
+                        sys_lines.append(f"Key@{m_off}: {kv}")
+            prev_sys_y_end = crop.y_end
             note_xs_by_voice: Dict[str, List[List[int]]] = {}
             for vb in crop.voice_bands:
                 meas_strs, meas_note_xs = _extract_voice_row_measures(
@@ -1084,8 +1288,27 @@ def scan_with_opencv(
                             crop.image, lb, ref_bars, tess_bin, lang, rapid_ocr=rapid_ocr, ref_note_xs=ref_nxs
                         )
                         non_empty = [c.strip() for c in l_chunks if c.strip()]
-                        # Skip volta ending markers (e.g. "I", "II") sitting between systems
-                        if not non_empty or all(re.fullmatch(r"[IVX12]+\.?", t) for t in non_empty):
+                        # Skip volta endings ("I", "II") and musical dynamics/tempo/rest markings (mp, mf, rit., cresc., Music N Bar)
+                        if not non_empty:
+                            continue
+                        flat_toks = [
+                            t.strip(".,;:!?-")
+                            for c in non_empty
+                            for t in c.split()
+                            if t.strip() and t.strip() != "~"
+                        ]
+                        _DYN_WORDS = {
+                            "p", "pp", "ppp", "mp", "mf", "f", "ff", "fff", "fp", "sfz", "sf", "m", "mt",
+                            "cresc", "decresc", "dim", "rit", "rall", "accel", "tempo", "poco", "al", "piu",
+                            "più", "molto", "subito", "fine", "dc", "ds", "coda", "music", "bar", "bars",
+                            "solo", "tutti", "unis", "unison", "div", "a",
+                        }
+                        if not flat_toks or all(
+                            re.fullmatch(r"[IVX0-9]+", t)
+                            or t.lower() in _DYN_WORDS
+                            or (len(t) == 1 and not t.isalpha())
+                            for t in flat_toks
+                        ):
                             continue
                         tag = base_tag if verse_num == 1 else f"{base_tag}{verse_num}"
                         sys_lines.append(f"{tag}: | " + " | ".join(l_chunks) + " |")
@@ -1120,6 +1343,9 @@ def scan_with_opencv(
                 dom_b = max(set(rounded_s), key=rounded_s.count)
                 dom_ratio = rounded_s.count(dom_b) / float(len(rounded_s))
                 cand_ts = "6/8" if dom_b == 6 else f"{dom_b}/4"
+                # Do not falsely switch 6/8 -> 3/4 (6 beamed eighth notes equal 3.0 quarter-note beats)
+                if cur_ts == "6/8" and dom_b == 3:
+                    cand_ts = "6/8"
                 if dom_b in (2, 3, 4, 6) and dom_ratio >= 0.65 and cand_ts != cur_ts:
                     sys_lines.insert(1, f"Time: {cand_ts}")
                     cur_ts = cand_ts
