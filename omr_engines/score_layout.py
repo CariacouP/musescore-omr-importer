@@ -128,13 +128,8 @@ def _grand_staff_has_lyrics(geom: PageGeometry, boxes: list[TextBox], part_idx: 
             continue
         sts_s = sorted(sts, key=lambda s: s.min_y)
         y_top, y_bot = sts_s[0].max_y + 0.3 * sts_s[0].unit_size, sts_s[1].min_y - 0.3 * sts_s[1].unit_size
-        if y_bot <= y_top:
-            continue
-        for b in boxes:
-            t = b.text.strip()
-            if y_top <= b.cy <= y_bot and b.confidence >= 0.35 and not is_expression_marking(t) and parse_chord_symbol(t) is None:
-                if any(ch.isalpha() and ch.islower() for ch in t):
-                    lyric_words += 1
+        if y_bot > y_top:
+            lyric_words += sum(1 for b in boxes if y_top <= b.cy <= y_bot and b.confidence >= 0.35 and not is_expression_marking(b.text) and parse_chord_symbol(b.text) is None and any(ch.isalpha() and ch.islower() for ch in b.text))
     return lyric_words >= 4
 
 

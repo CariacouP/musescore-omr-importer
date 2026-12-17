@@ -20,6 +20,9 @@ MUSIC_FONT_KEYWORDS: tuple[str, ...] = (
 _GLYPH_CHARS: frozenset[str] = frozenset("œŒπΠµ∆∑∏√∞≈≠≤≥†‡§¶◊&?#$%@^~|\\")
 
 
+_SMUFL_ACC: dict[int, str] = {0xE260: "b", 0xE262: "#", 0xED60: "b", 0xED62: "#"}
+
+
 def _is_usable_char(ch: str) -> bool:
     return bool(ch) and not (0xE000 <= (c := ord(ch)) <= 0xF8FF) and (c >= 32 or ch in ("\t", "\n", "\r"))
 
@@ -115,6 +118,10 @@ def _extract_pdf_text_boxes(source_pdf: Path, page_index: int, dpi: int) -> list
             boxes: list[TextBox] = []
             run: list[_CharBox] = []
             for i, (ch, font) in enumerate(char_fonts):
+                if ch and (acc := _SMUFL_ACC.get(ord(ch))) is not None:
+                    left, bottom, right, top = tp.get_charbox(i)
+                    run.append((acc, left * scale, (page_h - top) * scale, max(left * scale + 1.0, right * scale), max((page_h - top) * scale + 1.0, (page_h - bottom) * scale)))
+                    continue
                 is_smufl_dyn = bool(ch) and 0xE520 <= ord(ch) <= 0xE53D
                 if font in music_fonts or is_smufl_dyn:
                     boxes.extend(_split_hyphenated_chars(run, "pdf", 1.0))
@@ -195,6 +202,12 @@ def _compute_crop_bands(img_h: int, geometry: PageGeometry | None) -> list[tuple
     return bands or [(0, img_h)]
 
 
+def _is_cjk_or_noise_ocr(text: str, score: float) -> bool:
+    if score < 0.48 or not text.strip():
+        return True
+    return any(0x2E80 <= ord(ch) <= 0x9FFF or 0xF900 <= ord(ch) <= 0xFAFF for ch in text)
+
+
 def _extract_rapidocr_text_boxes(image_path: Path, geometry: PageGeometry | None = None) -> list[TextBox]:
     from PIL import Image
 
@@ -210,8 +223,9 @@ def _extract_rapidocr_text_boxes(image_path: Path, geometry: PageGeometry | None
             if boxes is None or txts is None or scores is None:
                 continue
             for poly, txt, score in zip(boxes, txts, scores):
-                xs = [float(pt[0]) for pt in poly]
-                ys = [float(pt[1]) + y0_b for pt in poly]
+                if _is_cjk_or_noise_ocr(str(txt), float(score)):
+                    continue
+                xs, ys = [float(pt[0]) for pt in poly], [float(pt[1]) + y0_b for pt in poly]
                 raw_boxes.extend(_split_line_to_boxes(str(txt), min(xs), min(ys), max(xs), max(ys), float(score)))
     return normalize_line_tokens(raw_boxes)
 
@@ -223,14 +237,12 @@ def _ocr_overlaps_pdf(ob: TextBox, pb: TextBox) -> bool:
         ox = min(ob.x1, pb.x1) - max(ob.x0, pb.x0)
         if ox > 0 and ox >= 0.25 * min(max(1.0, ob.width), max(1.0, pb.width)):
             return True
-        if ob.text.strip().lower() == pb.text.strip().lower() and abs(ob.cx - pb.cx) <= max(60.0, pb.width * 1.5):
-            return True
+        return ob.text.strip().lower() == pb.text.strip().lower() and abs(ob.cx - pb.cx) <= max(60.0, pb.width * 1.5)
     return False
 
 
 def _merge_pdf_and_ocr(pdf_boxes: list[TextBox], ocr_boxes: list[TextBox]) -> list[TextBox]:
-    extra = [ob for ob in ocr_boxes if not any(_ocr_overlaps_pdf(ob, pb) for pb in pdf_boxes)]
-    return [*pdf_boxes, *extra]
+    return [*pdf_boxes, *(ob for ob in ocr_boxes if not any(_ocr_overlaps_pdf(ob, pb) for pb in pdf_boxes))]
 
 
 def extract_text_boxes(

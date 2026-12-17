@@ -68,18 +68,14 @@ def _staff_to_box(
 def _build_staff_boxes(
     multi_staffs: list[Any], to_input_image: Callable[[Point2D], Point2D], system_parts: list[tuple[int, ...]] | None = None
 ) -> list[StaffBox]:
-    boxes: list[StaffBox] = []
-    idx = 0
+    boxes, idx = [], 0
     resolved_parts = system_parts if system_parts is not None else _assign_system_parts(multi_staffs)
     for sys_idx, (multi, slots) in enumerate(zip(multi_staffs, resolved_parts)):
         for local_i, staff in enumerate(getattr(multi, "staffs", [])):
-            part_idx = slots[local_i] if local_i < len(slots) else local_i
-            is_grand = bool(getattr(staff, "is_grandstaff", False))
-            split_fn = getattr(staff, "split", None) if is_grand else None
-            sub = split_fn() if callable(split_fn) else None
+            part_idx, is_grand = (slots[local_i] if local_i < len(slots) else local_i), bool(getattr(staff, "is_grandstaff", False))
+            sub = staff.split() if (is_grand and callable(getattr(staff, "split", None))) else None
             if sub is not None and len(sub) == 2:
-                boxes.append(_staff_to_box(idx, sys_idx, part_idx, sub[0], to_input_image, True, 1))
-                boxes.append(_staff_to_box(idx + 1, sys_idx, part_idx, sub[1], to_input_image, True, 2))
+                boxes.extend([_staff_to_box(idx, sys_idx, part_idx, sub[0], to_input_image, True, 1), _staff_to_box(idx + 1, sys_idx, part_idx, sub[1], to_input_image, True, 2)])
                 idx += 2
             else:
                 boxes.append(_staff_to_box(idx, sys_idx, part_idx, staff, to_input_image, is_grand, 1))
@@ -171,14 +167,14 @@ def _collect_page_comments(xml_el: ET.Element, all_comments: list[list[list[str 
     return tuple(len(p.findall("measure")) for p in parts_el)
 
 
-def _load_pdf_margin_boxes(source_input: Path | None, num_pages: int, dpi: int = 300) -> list[list[Any]]:
+def _load_pdf_margin_boxes(source_input: Path | None, page_indices: list[int], dpi: int = 300) -> list[list[Any]]:
     if source_input is None or not source_input.is_file() or source_input.suffix.lower() != ".pdf":
-        return [[] for _ in range(num_pages)]
+        return [[] for _ in page_indices]
     try:
         from omr_engines.text_ocr import _extract_pdf_text_boxes
-        return [_extract_pdf_text_boxes(source_input, page_index=i, dpi=dpi) for i in range(num_pages)]
+        return [_extract_pdf_text_boxes(source_input, page_index=i, dpi=dpi) for i in page_indices]
     except Exception:
-        return [[] for _ in range(num_pages)]
+        return [[] for _ in page_indices]
 
 
 def _write_merged_xml(page_xmls: list[Path], all_comments: list[list[list[str | None]]], output_path: Path, hm: Any) -> None:
@@ -211,28 +207,36 @@ def run_homr_direct(
     cfg = hm.ProcessingConfig(False, False, False, False, -1, use_gpu, seg_gpu, False, True)
     xml_args, t_cfg = hm.XmlGeneratorArguments(), StaffParsingConfig()
     t_cfg.use_gpu_inference, t_cfg.use_coreml_encoder = cfg.transformer_use_gpu, cfg.coreml_encoder
-    detected, expected_staffs = [], 0
+    detected, expected_staffs, last_err = [], 0, None
     try:
-        for img_path in image_paths:
+        for orig_idx, img_path in enumerate(image_paths):
             raw_img = cv2.imread(str(img_path))
-            ms, proc_img, debug, title_fut, _, to_in = hm.detect_staffs_in_image(str(img_path), cfg)
-            ms = hm.repair_systems(debug, ms)
-            if expected_staffs > 1 and ms:
+            try:
+                ms, proc_img, debug, title_fut, _, to_in = hm.detect_staffs_in_image(str(img_path), cfg)
+                ms = hm.repair_systems(debug, ms)
+            except Exception as exc:
+                last_err = exc
+                continue
+            if not ms:
+                continue
+            if expected_staffs > 1:
                 ms = regroup_page_systems(ms, expected_staffs, type(ms[0]))
             elif expected_staffs == 0 and (counts := [len(m.staffs) for m in ms if len(m.staffs) > 1]):
                 expected_staffs = max(set(counts), key=counts.count)
-            detected.append((raw_img.shape if raw_img is not None else (0, 0, 0), ms, proc_img, debug, title_fut, to_in))
-        page_boxes = _load_pdf_margin_boxes(source_input, len(detected))
-        doc_slots, ref_grand = assign_document_system_slots([d[1] for d in detected], [d[5] for d in detected], page_boxes)
+            detected.append((orig_idx, raw_img.shape if raw_img is not None else (0, 0, 0), ms, proc_img, debug, title_fut, to_in))
+        if not detected:
+            raise RuntimeError(str(last_err) if last_err else "No staffs found on any page")
+        page_boxes = _load_pdf_margin_boxes(source_input, [d[0] for d in detected])
+        doc_slots, ref_grand = assign_document_system_slots([d[2] for d in detected], [d[6] for d in detected], page_boxes)
         has_var = bool(ref_grand) and any(len(s) != len(ref_grand) for ps in doc_slots for s in ps)
         geometries, page_xmls, all_comments, inherited_times, known_clefs = [], [], [], None, {}
-        for idx, (raw_shape, ms, proc_img, debug, title_fut, to_in) in enumerate(detected):
+        for idx, (orig_idx, raw_shape, ms, proc_img, debug, title_fut, to_in) in enumerate(detected):
             result_staffs = (
                 parse_page_with_slots(debug, ms, proc_img, doc_slots[idx], ref_grand, t_cfg, to_in, known_clefs)
                 if (has_var and ms) else hm.parse_staffs(debug, ms, proc_img, selected_staff=-1, config=t_cfg, page_to_input_image=to_in)
             )
             title = str(title_fut.result(60) or "")
-            geom = extract_page_geometry(idx, raw_shape, ms, result_staffs, to_in, title, doc_slots[idx] if has_var else None)
+            geom = extract_page_geometry(orig_idx, raw_shape, ms, result_staffs, to_in, title, doc_slots[idx] if has_var else None)
             xml_el = hm.generate_xml(xml_args, result_staffs, title, inherited_times)
             geometries.append(replace(geom, xml_measure_counts=_collect_page_comments(xml_el, all_comments)))
             page_xml = work_dir / f"homr_page_{idx + 1:03d}.musicxml"
@@ -240,7 +244,7 @@ def run_homr_direct(
             page_xmls.append(page_xml)
             inherited_times = hm.last_time_signatures(xml_el)
     finally:
-        for _, _, _, debug_ref, _, _ in detected:
+        for _, _, _, _, debug_ref, _, _ in detected:
             if debug_ref is not None:
                 debug_ref.clean_debug_files_from_previous_runs()
     _write_merged_xml(page_xmls, all_comments, output_path, hm)

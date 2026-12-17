@@ -10,21 +10,8 @@ from omr_engines.barline_sync import apply_volta_endings, detect_volta_markers, 
 from omr_engines.harmony_parser import clear_existing_dynamics, parse_chord_symbol, resolve_measure_by_imgpos
 from omr_engines.homr_geometry import MeasureBox, PageGeometry, StaffBox
 from omr_engines.lyric_aligner import align_lyrics_dp, cluster_verse_rows, write_lyric
-from omr_engines.musicxml_credits import (
-    apply_page_defaults,
-    group_text_lines,
-    inject_footer_rights,
-    inject_header_credits,
-    strip_forced_breaks,
-)
-from omr_engines.score_layout import (
-    apply_instrument_labels,
-    attacked_notes_in_measure,
-    emit_direction_line,
-    extract_note_imgpos,
-    is_dynamic_token,
-    is_expression_marking,
-)
+from omr_engines.musicxml_credits import apply_page_defaults, group_text_lines, inject_footer_rights, inject_header_credits, strip_forced_breaks
+from omr_engines.score_layout import apply_instrument_labels, attacked_notes_in_measure, emit_direction_line, extract_note_imgpos, is_dynamic_token, is_expression_marking
 from omr_engines.text_ocr import TextBox
 
 
@@ -111,8 +98,16 @@ def _classify_page_boxes(
                 dirs.setdefault((*key, "below" if use_below else "above"), []).append(box)
             continue
         inter_sys = st_above is not None and st_below is not None and st_above.system_index != st_below.system_index
+        in_verse_stack = (
+            inter_sys and st_above.part_index not in instrumental_parts
+            and (txt.endswith("-") or txt.startswith("-") or any(
+                st_above.max_y < ob.cy < box.cy - 4.0 and (box.cy - ob.cy) <= max(28.0, st_above.unit_size * 2.4)
+                and not is_expression_marking(ob.text) and parse_chord_symbol(ob.text) is None
+                for ob in boxes
+            ))
+        )
         tight_above = (
-            ((st_below.min_y - box.cy) < (box.cy - st_above.max_y) * 0.75) if inter_sys
+            (not in_verse_stack and (st_below.min_y - box.cy) < (box.cy - st_above.max_y) * 0.75) if inter_sys
             else ((st_below.min_y - box.cy) <= 1.8 * st_below.unit_size
                   if (st_below is not None and st_above is not None and st_above.part_index not in instrumental_parts)
                   else ((st_below.min_y - box.cy) <= 3.5 * st_below.unit_size and (st_below.min_y - box.cy) < (box.cy - st_above.max_y) * 0.65 if (st_below and st_above) else False))

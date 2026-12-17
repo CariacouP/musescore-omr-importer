@@ -187,6 +187,7 @@ def inject_header_credits(
         injected += 1
 
     emit_credit("title", title_text, lines[title_idx], "center", "top", top_y)
+    sub_is_left = "subtitle" in cols and cols["subtitle"][0] == "left"
     for ctype, (justify, valign, phrases, first_seg) in cols.items():
         text = "\n".join(phrases)
         display_text = text
@@ -195,7 +196,8 @@ def inject_header_credits(
             sp_idx = min((i for i, ch in enumerate(text) if ch == " "), key=lambda i: abs(i - mid), default=-1)
             if sp_idx > 0:
                 display_text = text[:sp_idx] + "\n" + text[sp_idx + 1 :]
-        emit_credit(ctype, display_text, first_seg, justify, valign, sub_y if ctype == "subtitle" else bot_y)
+        y_pos = sub_y if (ctype == "subtitle" or (ctype == "composer" and sub_is_left)) else bot_y
+        emit_credit(ctype, display_text, first_seg, justify, valign, y_pos)
         if ctype in ("composer", "lyricist"):
             _set_creator(root, ctype, text.replace("\n", "; "))
     return injected

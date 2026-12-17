@@ -80,3 +80,27 @@ def test_score_title_ignores_smaller_top_left_lyricist() -> None:
     ]
     sc = _score_title(orig, rend)
     assert sc.score == 1.0
+
+
+def test_sanitize_orphan_tuplets_removes_unclosed_start() -> None:
+    from omr_engines.musicxml_sanitizer import sanitize_musicxml_for_musescore
+
+    xml = """<score-partwise version="4.0"><part id="P1"><measure number="1">
+      <attributes><divisions>6</divisions></attributes>
+      <note><rest/><duration>2</duration><voice>6</voice><type>eighth</type>
+        <time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>
+        <notations><tuplet type="start"/></notations>
+      </note>
+      <backup><duration>2</duration></backup>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>6</duration><voice>1</voice><staff>1</staff></note>
+      <backup><duration>6</duration></backup>
+      <forward><duration>3</duration></forward>
+      <note><pitch><step>D</step><octave>4</octave></pitch><duration>3</duration><voice>1</voice><staff>1</staff></note>
+    </measure></part></score-partwise>"""
+    root = ET.fromstring(xml)
+    fixed = sanitize_musicxml_for_musescore(root)
+    assert fixed >= 3
+    assert root.find(".//tuplet") is None
+    assert root.find(".//time-modification") is None
+    v1_notes = [n for n in root.findall(".//note") if n.findtext("voice") == "1"]
+    assert len(v1_notes) == 1  # second overlapping voice-1 note reassigned to free voice

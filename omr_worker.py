@@ -116,8 +116,11 @@ def run_omr_pipeline(
                         "status": "running", "stage": "verifying_concordance",
                         "message": "Verifying concordance vs original...", "engine": result.engine,
                     })
+                    music_idxs = [g.page_index for g in result.geometries if g.page_index < len(image_paths)]
+                    conc_imgs = [image_paths[i] for i in music_idxs] if music_idxs else image_paths
                     rep = verify_score_concordance(
-                        input_path, image_paths, rendered_pdf, result.output_musicxml, orig_dpi=dpi,
+                        input_path, conc_imgs, rendered_pdf, result.output_musicxml, orig_dpi=dpi,
+                        orig_page_indices=music_idxs or None,
                     )
                     conc_file = output_root / f"{stem}_concordance.json"
                     conc_file.write_text(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")

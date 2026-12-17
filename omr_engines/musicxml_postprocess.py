@@ -11,6 +11,7 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 from omr_engines.musicxml_credits import strip_forced_breaks
+from omr_engines.musicxml_sanitizer import sanitize_musicxml_for_musescore
 from omr_engines.score_verifier import verify_and_repair_score
 from omr_engines.spatial_reconciler import reconcile_text_into_musicxml
 from omr_engines.text_ocr import extract_text_boxes
@@ -179,16 +180,10 @@ def postprocess_musicxml(
 
 
 def run_hybrid_postprocess(
-    musicxml_path: Path,
-    image_paths: list[Path],
-    geometries: Sequence[Any],
-    source_input: Path | None = None,
-    dpi: int = 300,
-    ocr_text: bool = True,
-    refine_lyrics: bool = True,
-    strip_articulations: bool = False,
-    mark_uncertain: bool = False,
-    scan_annotations: bool = False,
+    musicxml_path: Path, image_paths: list[Path], geometries: Sequence[Any],
+    source_input: Path | None = None, dpi: int = 300, ocr_text: bool = True,
+    refine_lyrics: bool = True, strip_articulations: bool = False,
+    mark_uncertain: bool = False, scan_annotations: bool = False,
 ) -> PostProcessReport:
     """Run spatial OCR reconciliation, lyric refinement, cleanup, and score verification."""
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
@@ -201,11 +196,11 @@ def run_hybrid_postprocess(
     if ocr_text and geometries and image_paths:
         boxes = [
             extract_text_boxes(
-                image_paths[idx] if idx < len(image_paths) else image_paths[0],
-                source_pdf=source_pdf, page_index=idx, dpi=dpi, geometry=geom,
+                image_paths[g.page_index] if g.page_index < len(image_paths) else image_paths[0],
+                source_pdf=source_pdf, page_index=g.page_index, dpi=dpi, geometry=g,
                 include_image_ocr=scan_annotations,
             )
-            for idx, geom in enumerate(geometries)
+            for g in geometries
         ]
         rec = reconcile_text_into_musicxml(root, list(geometries), boxes, dpi=dpi)
         lyrics_inj, dirs_inj, credits_inj = rec.lyrics_injected, rec.directions_injected, rec.credits_injected
@@ -216,7 +211,7 @@ def run_hybrid_postprocess(
     hyphens, typos = refine_lyrics_in_tree(root, vocab, exact_only=has_pdf_lyrics) if (refine_lyrics and vocab) else (0, 0)
     removed = strip_stray_articulations(root) if strip_articulations else 0
     breaks_stripped = strip_forced_breaks(root)
-    sanitized = sanitize_measure_voices(root)
+    sanitized = sanitize_measure_voices(root) + sanitize_musicxml_for_musescore(root)
     ver = verify_and_repair_score(root, vocabulary=vocab, mark_uncertain=mark_uncertain, skip_lexical=has_pdf_lyrics)
 
     if any([lyrics_inj, dirs_inj, credits_inj, harm_inj, inst_inj, hyphens, typos, removed, breaks_stripped, sanitized, ver.lyric_adjustments, ver.lexical_fixes, ver.uncertain_marks]):
