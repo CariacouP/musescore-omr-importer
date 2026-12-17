@@ -595,7 +595,20 @@ def compile_dsl_to_musicxml(
     cur_key = key_info
     for m_idx in range(total_measures):
         if m_idx in score.keys_by_measure:
-            cur_key = parse_key_signature(score.keys_by_measure[m_idx], mode_override=score.mode)
+            cand_key = parse_key_signature(score.keys_by_measure[m_idx], mode_override=score.mode)
+            # Keep mid-score modulations in the nearest tonic octave (e.g. Bb3=58 -> G3=55, not G4=67)
+            bm = cand_key.base_midi
+            while bm - cur_key.base_midi > 6:
+                bm -= 12
+            while cur_key.base_midi - bm > 6:
+                bm += 12
+            cur_key = KeyInfo(
+                tonic_pc=cand_key.tonic_pc,
+                fifths=cand_key.fifths,
+                mode=cand_key.mode,
+                canonical_key=cand_key.canonical_key,
+                base_midi=bm,
+            )
         measure_keys.append(cur_key)
 
     resolved_by_voice: Dict[str, List[List[ResolvedEvent]]] = {}

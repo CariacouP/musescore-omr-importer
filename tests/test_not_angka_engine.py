@@ -269,5 +269,27 @@ S: | 1 2 3 4 |
     assert measures[1].find("attributes/key") is None
     assert measures[2].findtext("attributes/key/fifths") == "1"
     assert measures[2].find("note/pitch/step").text == "G"
+    assert measures[2].find("note/pitch/octave").text == "3"  # Bb3 (58) -> nearest G is G3 (55), not G4 (67)
     assert measures[3].findtext("attributes/key/fifths") == "-2"
     assert measures[3].find("note/pitch/step").text == "B"
+
+
+def test_not_angka_slashed_accidental_detection_and_erasure() -> None:
+    import cv2
+    import numpy as np
+    from omr_engines.not_angka.ocr_opencv import _detect_raw_slash_direction, _erase_diagonal_slash
+
+    # Synthetic sharp '/' over a vertical '1'
+    sharp_bin = np.zeros((34, 38), dtype=np.uint8)
+    sharp_bin[4:30, 17:21] = 255  # vertical stem of '1'
+    cv2.line(sharp_bin, (2, 31), (35, 2), 255, thickness=2)
+    assert _detect_raw_slash_direction(sharp_bin) == 1
+    sharp_gray = np.where(sharp_bin > 0, 20, 255).astype(np.uint8)
+    cleaned_sharp = _erase_diagonal_slash(sharp_gray, sharp_bin, +1)
+    assert cleaned_sharp.shape[1] < 20  # protruding slash removed, vertical stem preserved
+
+    # Synthetic flat '\' over a digit
+    flat_bin = np.zeros((34, 38), dtype=np.uint8)
+    flat_bin[4:8, 10:28] = 255  # top bar of '7'
+    cv2.line(flat_bin, (2, 2), (35, 31), 255, thickness=2)
+    assert _detect_raw_slash_direction(flat_bin) == -1

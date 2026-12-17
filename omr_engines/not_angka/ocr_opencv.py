@@ -515,9 +515,11 @@ def _extract_voice_row_measures(
     # Group hits into measures defined by barline X pairs
     measure_strs: List[str] = []
     measure_note_xs: List[List[int]] = []
+    max_span = max((bars[i + 1] - bars[i] for i in range(len(bars) - 1)), default=0)
+    min_meas_w = max(140, int(med_digit_h * 0.8)) if max_span >= 450 else max(12, int(med_digit_h * 0.8))
     for b_idx in range(len(bars) - 1):
         bx0, bx1 = bars[b_idx], bars[b_idx + 1]
-        if (bx1 - bx0) < max(12, int(med_digit_h * 0.8)):
+        if (bx1 - bx0) < min_meas_w:
             continue
         m_hits = [ht for ht in hits if bx0 < ht.x_center < bx1]
         if not m_hits:
@@ -895,9 +897,11 @@ def _extract_lyric_row_measures(
 
     chunks: List[str] = []
     meas_idx = 0
+    max_span = max((ref_bars[i + 1] - ref_bars[i] for i in range(len(ref_bars) - 1)), default=0)
+    min_meas_w = 140 if max_span >= 450 else 12
     for b_idx in range(len(ref_bars) - 1):
         bx0, bx1 = ref_bars[b_idx], ref_bars[b_idx + 1]
-        if (bx1 - bx0) < 12:
+        if (bx1 - bx0) < min_meas_w:
             continue
         in_meas = [(xl, xr, w) for xl, xr, w in words if bx0 <= ((xl + xr) / 2.0) < bx1]
         n_xs = ref_note_xs[meas_idx] if (ref_note_xs and meas_idx < len(ref_note_xs)) else []
@@ -1114,10 +1118,12 @@ def _detect_mid_score_key_changes(
 
     key_pat = re.compile(r"(?:^|[\s(\[])(?:1|Do|do)\s*=\s*([A-Ga-g](?:es|is|b|#)?)\b")
     found: List[Tuple[int, str]] = []
-    # Valid measure intervals (matching _extract_voice_row_measures skip of < 12px)
+    # Valid measure intervals (matching _extract_voice_row_measures skip of narrow cue boxes)
+    max_span = max((ref_bars[i + 1] - ref_bars[i] for i in range(len(ref_bars) - 1)), default=0)
+    min_meas_w = 140 if max_span >= 450 else 12
     intervals: List[Tuple[int, int]] = []
     for i in range(len(ref_bars) - 1):
-        if (ref_bars[i + 1] - ref_bars[i]) >= 12:
+        if (ref_bars[i + 1] - ref_bars[i]) >= min_meas_w:
             intervals.append((ref_bars[i], ref_bars[i + 1]))
 
     for box, txt in zip(boxes, txts):
