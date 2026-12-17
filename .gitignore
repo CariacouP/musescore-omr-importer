@@ -9,6 +9,8 @@ __pycache__/
 # OMR outputs and temporary artifacts
 omr_output/
 .omr_tmp/
+.audio_bench_cache/
+benchmark_corpus/
 .omr_job.json
 .omr_status.json
 musescore_omr_job.json

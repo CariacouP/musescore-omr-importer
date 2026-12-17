@@ -1,0 +1,4 @@
+# Dev-only dependencies for audio-score benchmark / error function
+# Audio DSP (chroma + subsequence DTW) uses pure numpy + stdlib wave.
+# Install with: uv pip install --python .venv/bin/python -r requirements-dev.txt
+yt-dlp>=2025.1.15
