@@ -15,6 +15,15 @@ import numpy as np
 
 from .dsl import normalize_ocr_text
 from .preprocess import PageLayout, SystemCrop, VoiceBand
+from .row_classifier import ocr_band_is_music, parse_voice_label_token
+from .scan_cleanup import binarize_page_safe
+from .score_repair import (
+    MeasureHit,
+    format_hits_to_measure_str,
+    measure_beats,
+    repair_measure_hits,
+    repair_voice_octave_outliers,
+)
 
 _RAPIDOCR_INSTANCE: Any = None
 _RAPIDOCR_CHECKED: bool = False
@@ -166,8 +175,10 @@ def _detect_beam_intervals(
     bh, bw = band_bin.shape
     search_h = max(4, min(bh, digit_top_y + 4))
     top_zone = band_bin[0:search_h, :]
+    # Close tiny 4px horizontal breaks in scanned/faint beams before opening
+    bridged = cv2.morphologyEx(top_zone, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
     h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(14, int(bw * 0.012)), 1))
-    horiz = cv2.morphologyEx(top_zone, cv2.MORPH_OPEN, h_kernel)
+    horiz = cv2.morphologyEx(bridged, cv2.MORPH_OPEN, h_kernel)
     num_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(horiz)
     beams: List[Tuple[int, int, int]] = []
     for idx in range(1, num_labels):
@@ -181,7 +192,11 @@ def _detect_beam_intervals(
 def _classify_slash_overlay(glyph_bin: np.ndarray, digit: int = 0) -> int:
     """Detect / (+1 sharp) or \\ (-1 flat) diagonal overlay inside a digit ROI."""
     h, w = glyph_bin.shape
-    if h < 14 or w < 10:
+    if h < 14 or w < 12:
+        return 0
+    # A true protruding accidental slash widens the digit bounding box (rejects narrow serif '1'/'7')
+    min_ratio = 0.68 if digit == 1 else 0.60
+    if w < int(h * min_ratio):
         return 0
 
     # Check continuous diagonal stroke spanning >= 80% of the ROI across opposite corners
@@ -209,15 +224,15 @@ def _classify_slash_overlay(glyph_bin: np.ndarray, digit: int = 0) -> int:
     pos_cov = _diag_coverage(pos=True) if (tr and bl) else 0.0
     neg_cov = _diag_coverage(pos=False) if (tl and br) else 0.0
 
-    # Sharp '/' is musically valid on 1, 2, 4, 5, 6; '2' and '4' naturally have '/' strokes so require >= 0.92
+    # Sharp '/' is musically valid on 1, 2, 4, 5, 6; '2' and '4' naturally have '/' strokes so require >= 0.94
     if digit in (1, 2, 4, 5, 6):
-        pos_thresh = 0.94 if digit in (2, 4) else 0.82
-        if pos_cov >= pos_thresh and pos_cov > neg_cov + 0.12:
+        pos_thresh = 0.95 if digit in (1, 2, 4) else 0.88
+        if pos_cov >= pos_thresh and pos_cov > neg_cov + 0.14:
             return 1
     # Flat '\' is musically valid on 2, 3, 5, 6, 7
     if digit in (2, 3, 5, 6, 7):
-        neg_thresh = 0.90 if digit == 2 else 0.82
-        if neg_cov >= neg_thresh and neg_cov > pos_cov + 0.12:
+        neg_thresh = 0.93 if digit == 2 else 0.88
+        if neg_cov >= neg_thresh and neg_cov > pos_cov + 0.14:
             return -1
     return 0
 
@@ -289,24 +304,31 @@ def _ocr_digits_batch(
 
     # 1. RapidOCR recognition-only mode (tiny ONNX model, ~2ms/digit, very high accuracy)
     if rapid_ocr is not None:
-        results: List[Optional[int]] = []
-        for crop in glyph_crops:
-            h, w = crop.shape[:2]
+        _char_map = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "!": "1", "S": "5", "s": "5", "Z": "2", "z": "2", "G": "6", "b": "6", "?": "7"})
+
+        def _rec_one(c_img: np.ndarray) -> Optional[int]:
+            h, w = c_img.shape[:2]
             scale = max(2.0, 40.0 / float(max(1, h)))
             resized = cv2.resize(
-                crop,
+                c_img,
                 (max(8, int(round(w * scale))), max(8, int(round(h * scale)))),
                 interpolation=cv2.INTER_CUBIC,
             )
             padded = cv2.copyMakeBorder(resized, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=255)
             res = rapid_ocr(padded, use_det=False, use_cls=False, use_rec=True)
-            txt = ""
-            if res is not None and getattr(res, "txts", None):
-                txt = str(res.txts[0]).strip()
-            # Normalize common single-char confusions on digits 0..7
-            txt = txt.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1").replace("|", "1")
+            txt = str(res.txts[0]).strip() if (res is not None and getattr(res, "txts", None)) else ""
+            txt = txt.translate(_char_map)
             m = re.search(r"[0-7]", txt)
-            results.append(int(m.group(0)) if m else None)
+            return int(m.group(0)) if m else None
+
+        results: List[Optional[int]] = []
+        for crop in glyph_crops:
+            val = _rec_one(crop)
+            if val is None and crop.size > 0:
+                # Retry once on contrast-boosted Otsu crop for faint dot-matrix/scanned digits
+                _, bin_c = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                val = _rec_one(bin_c)
+            results.append(val)
         return results
 
     if not tesseract_bin:
@@ -368,10 +390,16 @@ def _extract_voice_row_measures(
     vb: VoiceBand,
     tesseract_bin: Optional[str],
     rapid_ocr: Any = None,
-) -> Tuple[List[str], List[List[int]]]:
-    """Extract measures for a single voice band using barlines, beam lines, dots, and Tesseract."""
-    ys = max(0, vb.y_start - 18)
-    ye = min(crop_gray.shape[0], vb.y_end + 12)
+    y_min_bound: int = 0,
+    y_max_bound: Optional[int] = None,
+) -> Tuple[List[List[MeasureHit]], List[Tuple[int, int]], List[Tuple[int, int]], np.ndarray, int]:
+    """Extract measures for a single voice band using barlines, beam lines, dots, and OCR."""
+    max_h = crop_gray.shape[0] if y_max_bound is None else min(crop_gray.shape[0], y_max_bound)
+    ys = max(y_min_bound, vb.y_start - 18)
+    ye = min(max_h, vb.y_end + 12)
+    if ye <= ys + 6:
+        ys = max(0, vb.y_start - 4)
+        ye = min(crop_gray.shape[0], vb.y_end + 4)
     band_gray = crop_gray[ys:ye, :]
     band_bin = crop_bin[ys:ye, :]
     bh, bw = band_bin.shape
@@ -400,8 +428,8 @@ def _extract_voice_row_measures(
     mid_y = float(np.median(digit_cy_list)) if digit_cy_list else (bh / 2.0)
 
     digit_top_est = max(0, int(mid_y - med_digit_h * 0.55))
-    # Search slightly higher above vb.y_start for thin beams sitting 14..24px above digits
-    beam_ys = max(0, vb.y_start - 26)
+    # Search slightly higher above vb.y_start for thin beams without crossing into the voice band above
+    beam_ys = max(y_min_bound, vb.y_start - 26)
     beam_band_bin = crop_bin[beam_ys:ye, :]
     beam_digit_top = digit_top_est + (ys - beam_ys)
     beams = _detect_beam_intervals(beam_band_bin, beam_digit_top)
@@ -416,9 +444,12 @@ def _extract_voice_row_measures(
         cx = int(round(centroids[i][0]))
         cy = int(round(centroids[i][1]))
 
-        # Skip known consensus barlines and adjacent twin strokes of double/repeat barlines (||, ||:)
-        if any(abs(cx - bx) <= 18 for bx in bars) and cw <= max(8, int(med_digit_h * 0.35)) and ch >= int(med_digit_h * 0.85):
-            continue
+        # Skip known consensus barlines (both slightly-tilted '|' and typewriter '/' strokes)
+        if any(abs(cx - bx) <= 18 for bx in bars) and ch >= int(med_digit_h * 0.80):
+            if cw <= max(14, int(med_digit_h * 0.42)):
+                continue
+            if cw <= int(med_digit_h * 0.90) and _detect_raw_slash_direction(band_bin[y : y + ch, x : x + cw]) == 1:
+                continue
         if x < (bars[0] - 4):
             continue
         # Skip horizontal beams
@@ -426,11 +457,13 @@ def _extract_voice_row_measures(
             continue
 
         # Tiny dot (either octave dot above/below digit OR prolongation dot on baseline)
-        # Reject clipped edge fragments (fermatas/slurs) and non-compact slivers
-        if cw <= max(9, int(med_digit_h * 0.40)) and ch <= max(9, int(med_digit_h * 0.40)) and area >= 6:
+        # Reject clipped edge fragments (fermatas/slurs), beam specks, and non-compact slivers
+        if cw <= max(10, int(med_digit_h * 0.40)) and ch <= max(10, int(med_digit_h * 0.40)) and area >= 6:
             aspect = cw / float(max(1, ch))
             fill_ratio = area / float(max(1, cw * ch))
-            if y > 1 and (y + ch) < (bh - 1) and 0.5 <= aspect <= 1.85 and fill_ratio >= 0.42:
+            beam_cy = cy + (ys - beam_ys)
+            on_beam = any((bx1 - 2) <= cx <= (bx2 + 2) and abs(beam_cy - by) <= 4 for bx1, bx2, by in beams)
+            if not on_beam and y > 1 and (y + ch) < (bh - 1) and 0.5 <= aspect <= 1.85 and fill_ratio >= 0.42:
                 small_dots.append((cx, cy, cw, ch))
             continue
 
@@ -492,7 +525,7 @@ def _extract_voice_row_measures(
                 repeat_dot_indices.add(idx_b)
 
     # Classify small_dots as octave dots attached to nearest note OR standalone prolongation dots
-    max_oct_gap = max(14, int(med_digit_h * 0.65))
+    max_oct_gap = max(10, min(18, int(med_digit_h * 0.50)))
     for idx_d, (dcx, dcy, _dw, _dh) in enumerate(small_dots):
         if idx_d in repeat_dot_indices:
             continue
@@ -513,71 +546,42 @@ def _extract_voice_row_measures(
     hits.sort(key=lambda item: item.x_center)
 
     # Group hits into measures defined by barline X pairs
-    measure_strs: List[str] = []
-    measure_note_xs: List[List[int]] = []
+    measure_hits_list: List[List[MeasureHit]] = []
+    measure_intervals: List[Tuple[int, int]] = []
     max_span = max((bars[i + 1] - bars[i] for i in range(len(bars) - 1)), default=0)
     min_meas_w = max(140, int(med_digit_h * 0.8)) if max_span >= 450 else max(12, int(med_digit_h * 0.8))
     for b_idx in range(len(bars) - 1):
         bx0, bx1 = bars[b_idx], bars[b_idx + 1]
         if (bx1 - bx0) < min_meas_w:
             continue
+        measure_intervals.append((bx0, bx1))
         m_hits = [ht for ht in hits if bx0 < ht.x_center < bx1]
-        if not m_hits:
-            measure_strs.append("")
-            measure_note_xs.append([])
-            continue
-        measure_note_xs.append([ht.x_center for ht in m_hits if ht.kind == "note"])
-
-        # Determine beam level per hit from detected horizontal beams overlapping x_center
-        parts: List[str] = []
-        cur_lvl = 0
+        mh_row: List[MeasureHit] = []
         for ht in m_hits:
             beam_count = sum(1 for (x1, x2, _by) in beams if (x1 - 3) <= ht.x_center <= (x2 + 3))
-            lvl = min(2, beam_count)
-            if lvl != cur_lvl:
-                if cur_lvl == 2:
-                    parts.append("=")
-                elif cur_lvl == 1:
-                    parts.append("_")
-                if lvl == 1:
-                    parts.append("_")
-                elif lvl == 2:
-                    parts.append("=")
-                cur_lvl = lvl
+            mh_row.append(
+                MeasureHit(
+                    x_center=ht.x_center,
+                    x_left=ht.x_left,
+                    x_right=ht.x_right,
+                    kind=ht.kind,
+                    digit=ht.digit,
+                    alt=ht.alt,
+                    oct=ht.oct,
+                    beam_level=min(2, beam_count),
+                )
+            )
+        measure_hits_list.append(mh_row)
 
-            if ht.kind == "dot":
-                parts.append(".")
-            elif ht.kind == "rest":
-                parts.append("0")
-            else:
-                sym = str(ht.digit)
-                if ht.alt > 0:
-                    sym += "/"
-                elif ht.alt < 0:
-                    sym += "\\"
-                if ht.oct > 0:
-                    sym += "'" * ht.oct
-                elif ht.oct < 0:
-                    sym += "," * (-ht.oct)
-                parts.append(sym)
-        if cur_lvl == 2:
-            parts.append("=")
-        elif cur_lvl == 1:
-            parts.append("_")
-        s_meas = " ".join(parts)
-        s_meas = re.sub(r"_\s+", "_", s_meas)
-        s_meas = re.sub(r"\s+_", "_", s_meas)
-        s_meas = re.sub(r"=\s+", "=", s_meas)
-        s_meas = re.sub(r"\s+=", "=", s_meas)
-        measure_strs.append(s_meas)
-
-    return measure_strs, measure_note_xs
+    return measure_hits_list, measure_intervals, [(x1, x2) for x1, x2, _by in beams], band_gray, digit_top_est
 
 
 def _clean_lyric_token(tok: str) -> str:
     """Fix common OCR digit-for-letter confusions inside lyric words (e.g. 'b1s' -> 'bis', 'V1' -> 'vi')."""
     s = tok.strip()
-    if not s:
+    # Strip non-Latin/CJK hallucinations emitted by multilingual OCR on dashed extender lines
+    s = re.sub(r"[^\x20-\x7EÀ-ÿ–—−'\".,;:!?()\[\]0-9&+/_-]", "", s).strip()
+    if not s or re.fullmatch(r"[-._~]+", s):
         return ""
     if re.search(r"[A-Za-zÀ-ÿ]", s) and not re.match(r"^\d+[-.)]", s):
         s = re.sub(r"(?<=[A-Za-zÀ-ÿ])1(?=[A-Za-zÀ-ÿ])", "i", s)
@@ -851,7 +855,7 @@ def _extract_lyric_row_measures(
             else:
                 merged_missed.append([x0m, y0m, x1m, y1m])
 
-        for x0m, y0m, x1m, y1m in merged_missed:
+        for x0m, y0m, x1m, y1m in merged_missed[:25]:
             if (x1m - x0m) > 55:
                 continue
             c_img = row_img[max(0, y0m - 4) : min(rh, y1m + 4), max(0, x0m - 4) : min(rw, x1m + 4)]
@@ -969,16 +973,7 @@ def _prepare_system_voices_and_bars(
             txts = getattr(res, "txts", None)
             if not txts:
                 continue
-            raw = re.sub(r"[\s:.\-]+", "", str(txts[0]).upper())
-            lbl: Optional[str] = None
-            if raw in ("S", "S/A", "SA", "S1", "S2", "5/A"):
-                lbl = "S"
-            elif raw == "A":
-                lbl = "A"
-            elif raw in ("T", "T/B", "TB"):
-                lbl = "T"
-            elif raw in ("B", "8"):
-                lbl = "B"
+            lbl = parse_voice_label_token(str(txts[0]))
             if lbl is not None:
                 detected_labels[idx] = lbl
                 if gx1 > max_label_x:
@@ -1056,9 +1051,10 @@ def _prepare_system_voices_and_bars(
             ref_bars = [x_open] + ref_bars
 
     # 2b. Append synthetic closing barline when trailing measure has no closing '|'
-    # Skip 24px past ref_bars[-1] so the second stroke of a double barline '||' is never mistaken for a note
+    # Skip 24px past ref_bars[-1] so the second stroke of a double barline '||' is never mistaken for a note.
+    # For multi-voice systems (>= 3 voices), require >= 2 voices with trailing notes (ignores single-line watermarks).
     if ref_bars and (w - ref_bars[-1]) >= max(100, int(w * 0.06)):
-        has_post_notes = False
+        post_voices = 0
         for vb in voice_bands:
             y0 = max(0, vb.y_start - 6)
             y1 = min(h, vb.y_end + 6)
@@ -1072,9 +1068,9 @@ def _prepare_system_voices_and_bars(
                 and not (int(stats[k][2]) <= 7 and int(stats[k][3]) >= 35)
                 for k in range(1, nl)
             ):
-                has_post_notes = True
-                break
-        if has_post_notes:
+                post_voices += 1
+        needed = 2 if len(voice_bands) >= 3 else 1
+        if post_voices >= needed:
             ref_bars = ref_bars + [w - 1]
 
     # 3. Harmonize voice barlines so every voice in the system emits the same measure grid
@@ -1214,7 +1210,15 @@ def scan_with_opencv(
             sys_counter += 1
             if status_cb:
                 status_cb(f"Analyzing system {sys_counter}/{max(1, total_systems)} with OpenCV + {ocr_label}...")
-            _, crop_bin = cv2.threshold(crop.image, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            crop_bin = binarize_page_safe(crop.image)
+
+            # Drop stray single-band systems that OCR confirms are actually lyric/text lines
+            if len(crop.voice_bands) == 1 and rapid_ocr is not None and len(crop.voice_bands[0].barline_xs) <= 3:
+                vb0 = crop.voice_bands[0]
+                if ocr_band_is_music(crop.image[vb0.y_start : vb0.y_end, :], rapid_ocr) is False:
+                    prev_sys_y_end = crop.y_end
+                    sys_counter -= 1
+                    continue
 
             sys_lines: List[str] = [f"[System {sys_counter}]"]
             sys_beats: List[float] = []
@@ -1230,31 +1234,61 @@ def scan_with_opencv(
                     else:
                         sys_lines.append(f"Key@{m_off}: {kv}")
             prev_sys_y_end = crop.y_end
-            note_xs_by_voice: Dict[str, List[List[int]]] = {}
-            for vb in crop.voice_bands:
-                meas_strs, meas_note_xs = _extract_voice_row_measures(
-                    crop.image, crop_bin, vb, tess_bin, rapid_ocr=rapid_ocr
+            # Extract structured hits for all voices in this system, clamping each band's vertical bounds
+            # to the midpoint between adjacent voices so lower octave dots never bleed into the voice below.
+            raw_voice_data: List[Tuple[VoiceBand, List[List[MeasureHit]], List[Tuple[int, int]], List[Tuple[int, int]], np.ndarray, int]] = []
+            for v_i, vb in enumerate(crop.voice_bands):
+                y_lo = 0 if v_i == 0 else (crop.voice_bands[v_i - 1].y_end + vb.y_start) // 2
+                y_hi = crop.image.shape[0] if v_i + 1 >= len(crop.voice_bands) else (vb.y_end + crop.voice_bands[v_i + 1].y_start) // 2
+                m_hits_list, m_intervals, v_beams, b_gray, y_top_est = _extract_voice_row_measures(
+                    crop.image, crop_bin, vb, tess_bin, rapid_ocr=rapid_ocr, y_min_bound=y_lo, y_max_bound=y_hi
                 )
+                raw_voice_data.append((vb, m_hits_list, m_intervals, v_beams, b_gray, y_top_est))
+
+            # Determine target beats per measure for conservative repair (explicit header time_sig if present)
+            header_target_beats: Optional[float] = None
+            if meta.get("time_sig"):
+                m_tb = re.match(r"^(\d+)/(\d+)$", meta["time_sig"].strip())
+                if m_tb:
+                    header_target_beats = float(int(m_tb.group(1)))
+            if header_target_beats is None:
+                cand_bs = [int(round(measure_beats(mh))) for _vb, mhl, *_ in raw_voice_data for mh in mhl if 2 <= round(measure_beats(mh)) <= 6]
+                if len(cand_bs) >= 3:
+                    dom = max(set(cand_bs), key=cand_bs.count)
+                    if cand_bs.count(dom) / float(len(cand_bs)) >= 0.45:
+                        header_target_beats = float(dom)
+
+            note_xs_by_voice: Dict[str, List[List[int]]] = {}
+            for v_idx, (vb, m_hits_list, m_intervals, _v_beams, b_gray, y_top_est) in enumerate(raw_voice_data):
+                peer_beams = [
+                    bs for j_idx, (*_, other_beams, _, _) in enumerate(raw_voice_data) if j_idx != v_idx for bs in other_beams
+                ]
+                repaired_measures: List[List[MeasureHit]] = []
+                for m_idx, mh_row in enumerate(m_hits_list):
+                    bx0, bx1 = m_intervals[m_idx] if m_idx < len(m_intervals) else (0, crop.image.shape[1])
+                    # Do not force pickup measure (sys 1, m 0) to expand/shrink if clearly shorter
+                    is_pickup_cand = sys_counter == 1 and m_idx == 0 and header_target_beats is not None and measure_beats(mh_row) < header_target_beats
+                    tb = None if is_pickup_cand else header_target_beats
+                    rep_row, _log = repair_measure_hits(
+                        mh_row, bx0, bx1, tb, peer_beams=peer_beams, band_gray=b_gray, y_top_est=y_top_est
+                    )
+                    repaired_measures.append(rep_row)
+                repair_voice_octave_outliers(repaired_measures)
+
+                meas_strs = [format_hits_to_measure_str(mr) for mr in repaired_measures]
+                meas_note_xs = [[ht.x_center for ht in mr if ht.kind == "note"] for mr in repaired_measures]
                 note_xs_by_voice[vb.label] = meas_note_xs
                 if meas_strs:
                     sys_lines.append(f"{vb.label}: | " + " | ".join(meas_strs) + " |")
-                    for ms in meas_strs:
-                        toks = re.findall(r"_[^_]+_|=[^=]+=|[0-7\.][^\s_=]*", ms)
-                        beats = 0.0
-                        for tk in toks:
-                            if tk.startswith("_") and tk.endswith("_"):
-                                beats += 0.5 * len(tk[1:-1].split())
-                            elif tk.startswith("=") and tk.endswith("="):
-                                beats += 0.25 * len(tk[1:-1].split())
-                            else:
-                                beats += 1.0
+                    for mr in repaired_measures:
+                        beats = measure_beats(mr)
                         if beats >= 1.5:
                             inferred_beat_counts.append(beats)
                             sys_beats.append(beats)
 
-            # Map valid lyric bands (text height 16..55px) to the nearest voice band above each lyric row.
+            # Map valid lyric bands (text height 16..68px) to the nearest voice band above each lyric row.
             # Supports both single shared lyric rows and staggered multi-voice lyric rows (e.g. S/A vs T/B).
-            valid_lbs = [(ys, ye) for (ys, ye) in crop.lyric_bands if 16 <= (ye - ys) <= 55]
+            valid_lbs = [(ys, ye) for (ys, ye) in crop.lyric_bands if 16 <= (ye - ys) <= 68]
             if valid_lbs and crop.voice_bands:
                 owner_groups: List[Tuple[VoiceBand, List[Tuple[int, int]]]] = []
                 owner_idx_by_label: Dict[str, int] = {}

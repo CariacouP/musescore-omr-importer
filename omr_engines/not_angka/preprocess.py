@@ -14,6 +14,27 @@ import cv2
 import numpy as np
 
 
+from .barlines import (
+    detect_band_barlines,
+    split_tall_band_by_valleys,
+    strip_tall_vertical_strokes,
+)
+from .row_classifier import (
+    compute_band_music_features,
+    is_text_like_band_robust,
+    ocr_band_is_music,
+)
+from .scan_cleanup import (
+    binarize_page_safe,
+    deskew_coarse_to_fine,
+    detect_dashed_dividers,
+    looks_like_music_or_text_block,
+    normalize_illumination,
+    normalize_page_width,
+    strip_edge_binding,
+)
+
+
 @dataclass
 class VoiceBand:
     y_start: int
@@ -126,54 +147,18 @@ def load_grayscale_image(image_path: str) -> np.ndarray:
 
 
 def preprocess_page_image(gray: np.ndarray) -> np.ndarray:
-    """Normalize resolution, deskew slightly tilted scans, and enhance contrast gently."""
-    h, w = gray.shape[:2]
-    # Upscale small scans so tiny octave dots and beams remain crisp (>= 1400px wide)
-    if w < 1400:
-        scale = 1600.0 / float(w)
-        gray = cv2.resize(gray, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_CUBIC)
-
-    deskewed = _deskew_image(gray)
+    """Normalize resolution, flatten scan lighting, deskew, and enhance contrast gently."""
+    gray = normalize_page_width(gray)
+    lit = normalize_illumination(gray)
+    deskewed = _deskew_image(lit)
     # Gentle contrast normalization preserving small dots (no aggressive blur)
     norm = cv2.normalize(deskewed, None, 0, 255, cv2.NORM_MINMAX)
     return norm
 
 
 def _deskew_image(gray: np.ndarray) -> np.ndarray:
-    """Estimate small page skew in [-4.0, +4.0] degrees via horizontal projection variance."""
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    # Downsample for fast angle search
-    h, w = binary.shape
-    scale = min(1.0, 900.0 / float(w))
-    small = cv2.resize(binary, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-
-    best_angle = 0.0
-    best_score = -1.0
-    sh, sw = small.shape
-    center = (sw / 2.0, sh / 2.0)
-
-    for angle in np.linspace(-3.0, 3.0, 25):
-        mat = cv2.getRotationMatrix2D(center, float(angle), 1.0)
-        rot = cv2.warpAffine(small, mat, (sw, sh), flags=cv2.INTER_NEAREST, borderValue=0)
-        proj = rot.sum(axis=1, dtype=np.float64)
-        score = float(np.var(proj))
-        if score > best_score:
-            best_score = score
-            best_angle = float(angle)
-
-    if abs(best_angle) < 0.2:
-        return gray
-
-    full_center = (w / 2.0, h / 2.0)
-    full_mat = cv2.getRotationMatrix2D(full_center, best_angle, 1.0)
-    return cv2.warpAffine(
-        gray,
-        full_mat,
-        (w, h),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=255,
-    )
+    """Estimate small page skew in [-5.0, +5.0] degrees via coarse-to-fine projection variance."""
+    return deskew_coarse_to_fine(gray, max_angle=5.0)
 
 
 def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.ndarray, List[int]]:
@@ -182,7 +167,10 @@ def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.
     clean = binary_inv.copy()
     mask = np.zeros_like(binary_inv)
 
-    # 1. Long vertical/horizontal border frame lines (>= 45% of page dimension)
+    # 1. Strip spiral binding coils and dark edge-touching scanner shadows
+    strip_edge_binding(clean, mask)
+
+    # 2. Long vertical/horizontal border frame lines (>= 45% of page dimension)
     v_len = max(40, int(h * 0.45))
     v_lines = cv2.morphologyEx(clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len)))
     v_lines = cv2.dilate(v_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 1)))
@@ -205,14 +193,19 @@ def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.
     mask[h_lines > 0] = 255
     clean[mask > 0] = 0
 
-    # 2. Large graphic illustrations (logos, portraits, drawings spanning multiple rows)
-    closed = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    # Also detect dashed horizontal divider lines (e.g. '--------') as system breaks
+    h_divider_ys = detect_dashed_dividers(clean, h_divider_ys)
+
+    # 3. Large graphic illustrations (logos, portraits, drawings) — never delete periodic music/text blocks
+    closed = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11)))
     n_lbl, _labels, stats, _ = cv2.connectedComponentsWithStats(closed)
     min_gh = max(100, int(h * 0.05))
     min_gw = max(100, int(w * 0.06))
     for idx in range(1, n_lbl):
         x, y, cw, ch, _area = [int(v) for v in stats[idx]]
         if ch >= min_gh and cw >= min_gw:
+            if looks_like_music_or_text_block(clean[y : y + ch, x : x + cw]):
+                continue
             mask[y : y + ch, x : x + cw] = 255
             clean[y : y + ch, x : x + cw] = 0
 
@@ -221,38 +214,18 @@ def _strip_borders_and_graphics(binary_inv: np.ndarray) -> Tuple[np.ndarray, np.
 
 def _is_text_like_band(band_bin: np.ndarray) -> bool:
     """Return True if a horizontal band looks like prose/lyrics rather than spaced Not Angka digits."""
-    bh, bw = band_bin.shape[:2]
-    if bh < 10 or bw < 20:
-        return True
-    close_w = max(7, min(11, int(round(bh * 0.22))))
-    hclose = cv2.morphologyEx(band_bin, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, 1)))
-    nl, _labels, stats, _ = cv2.connectedComponentsWithStats(hclose)
-    widths = [int(stats[k][2]) for k in range(1, nl) if stats[k][3] >= bh * 0.35 and stats[k][2] >= 3]
-    if not widths:
-        return True
-    wide_words = sum(1 for ww in widths if ww >= bh * 1.8)
-    return (wide_words / float(len(widths))) >= 0.10
+    return is_text_like_band_robust(band_bin)
 
 
 def _find_ink_bands(binary_inv: np.ndarray, min_row_density: float = 0.008, merge_gap: int = 4) -> List[Tuple[int, int]]:
     """Find horizontal [y_start, y_end] bands containing dark ink pixels, ignoring tall brackets and barlines."""
     h, w = binary_inv.shape
     proj_bin = binary_inv
-    if h >= 250:
-        # Remove tall thin vertical strokes (ChoirStaff brackets and barlines) so they never bridge
-        # voice bands with dynamics, beams, or lyrics during horizontal projection.
-        v_min_h = max(52, int(h * 0.015))
-        v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_min_h))
-        v_lines = cv2.morphologyEx(binary_inv, cv2.MORPH_OPEN, v_kernel)
-        if np.any(v_lines):
-            nl, labels, stats, _ = cv2.connectedComponentsWithStats(v_lines)
-            thin_v = np.zeros_like(binary_inv)
-            for k in range(1, nl):
-                if int(stats[k][2]) <= 10 and int(stats[k][3]) >= v_min_h:
-                    thin_v[labels == k] = 255
-            if np.any(thin_v):
-                thin_v = cv2.dilate(thin_v, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 3)))
-                proj_bin = cv2.subtract(binary_inv, thin_v)
+    if h >= 180:
+        # Remove tall thin vertical/slightly-tilted strokes (ChoirStaff brackets and barlines) so they never
+        # bridge voice bands with dynamics, beams, or lyrics during horizontal projection.
+        v_min_h = max(48, int(h * 0.015))
+        proj_bin = strip_tall_vertical_strokes(binary_inv, min_h=v_min_h)
 
     row_counts = np.count_nonzero(proj_bin > 0, axis=1)
     thresh = max(12, int(w * min_row_density))
@@ -281,57 +254,23 @@ def _find_ink_bands(binary_inv: np.ndarray, min_row_density: float = 0.008, merg
             merged[-1] = (prev_s, ye)
         else:
             merged.append((ys, ye))
+    # Split any tall merged bands (e.g. slightly skewed or tightly stacked rows) at projection valleys
+    if h >= 180:
+        split_out: List[Tuple[int, int]] = []
+        max_bh = max(78, int(round(w * 0.032)))
+        for ys, ye in merged:
+            split_out.extend(split_tall_band_by_valleys(proj_bin, ys, ye, max_band_h=max_bh))
+        return split_out
     return merged
 
 
 def _detect_barlines_in_band(band_bin: np.ndarray) -> List[int]:
-    """Detect X positions of vertical barlines inside a voice band."""
-    bh, bw = band_bin.shape
-    if bh < 14 or bw < 20:
-        return []
-
-    # A barline is an isolated tall vertical stroke (>= 28px and >= 72% of band height; rejects 22-26px lyric 'i'/'l')
-    v_len = max(28, int(bh * 0.72))
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_len))
-    vert = cv2.morphologyEx(band_bin, cv2.MORPH_OPEN, v_kernel)
-
-    # Also compute original connected components so wide digits ('0', serif '1') are never mistaken for '|'
-    _orig_n, orig_labels, orig_stats, _ = cv2.connectedComponentsWithStats(band_bin)
-
-    num_labels, _labels, stats, centroids = cv2.connectedComponentsWithStats(vert)
-    xs: List[int] = []
-    for idx in range(1, num_labels):
-        x, y, cw, ch, _area = [int(v) for v in stats[idx]]
-        if ch >= v_len and cw <= 5:
-            # Verify the parent connected component in band_bin is thin (not a wide digit like '0')
-            ymid = min(bh - 1, y + ch // 2)
-            xmid = min(bw - 1, x + cw // 2)
-            parent_lbl = int(orig_labels[ymid, xmid])
-            if parent_lbl > 0:
-                parent_w = int(orig_stats[parent_lbl][2])
-                if parent_w > 8:
-                    continue
-            # Ensure stroke is isolated horizontally near top, middle, and bottom
-            x0, x1 = max(0, x - 6), min(bw, x + cw + 6)
-            isolated = True
-            for frac in (0.12, 0.5, 0.88):
-                yc = min(bh - 1, y + int(ch * frac))
-                if int(np.count_nonzero(band_bin[yc, x0:x1])) > cw + 2:
-                    isolated = False
-                    break
-            if isolated:
-                xs.append(int(round(centroids[idx][0])))
-
-    xs.sort()
-    merged: List[int] = []
-    min_dist = max(16, int(bh * 0.45))
-    for x in xs:
-        if not merged or (x - merged[-1]) > min_dist:
-            merged.append(x)
-    return merged
+    """Detect X positions of vertical ('|') or typewriter slash ('/') barlines inside a voice band."""
+    xs, _kind = detect_band_barlines(band_bin, allow_slash=True)
+    return xs
 
 
-def _consensus_barlines(voice_bands: List[VoiceBand], tol: int = 10) -> List[int]:
+def _consensus_barlines(voice_bands: List[VoiceBand], tol: int = 14) -> List[int]:
     """Compute shared barline X coordinates agreed upon by >= 2 voices in a system."""
     if not voice_bands:
         return []
@@ -351,21 +290,34 @@ def _consensus_barlines(voice_bands: List[VoiceBand], tol: int = 10) -> List[int
         else:
             clusters.append([(x, v_idx)])
 
+    # Prefer >= 3 votes on 4-voice systems so two vertically aligned '1' digits never split a measure.
+    # Then selectively promote 2-vote clusters only inside wide gaps (> 1.45 * median bar span).
     min_votes = 3 if len(voice_bands) >= 4 else 2
     consensus: List[int] = []
+    two_vote_cands: List[int] = []
     for cl in clusters:
         distinct_voices = {v_idx for _x, v_idx in cl}
+        avg_x = int(round(sum(x for x, _v in cl) / float(len(cl))))
         if len(distinct_voices) >= min_votes:
-            avg_x = int(round(sum(x for x, _v in cl) / float(len(cl))))
             consensus.append(avg_x)
+        elif len(distinct_voices) >= 2:
+            two_vote_cands.append(avg_x)
 
     if len(consensus) < 2 and min_votes > 2:
-        consensus = []
-        for cl in clusters:
-            distinct_voices = {v_idx for _x, v_idx in cl}
-            if len(distinct_voices) >= 2:
-                avg_x = int(round(sum(x for x, _v in cl) / float(len(cl))))
-                consensus.append(avg_x)
+        consensus = sorted(set(consensus + two_vote_cands))
+    elif len(consensus) >= 2 and two_vote_cands and min_votes > 2:
+        spans = [consensus[i + 1] - consensus[i] for i in range(len(consensus) - 1) if (consensus[i + 1] - consensus[i]) >= 120]
+        if spans:
+            med_span = float(min(spans)) if len(spans) == 2 else float(np.median(spans))
+            added: List[int] = []
+            for i in range(len(consensus) - 1):
+                xa, xb = consensus[i], consensus[i + 1]
+                if (xb - xa) >= med_span * 1.45:
+                    for cx in two_vote_cands:
+                        if (xa + int(med_span * 0.45)) <= cx <= (xb - int(med_span * 0.45)):
+                            added.append(cx)
+            if added:
+                consensus = sorted(consensus + added)
 
     if len(consensus) >= 2:
         # Remove spurious left-margin voice label stroke if followed immediately (< 35px) by opening barline
@@ -378,32 +330,59 @@ def _consensus_barlines(voice_bands: List[VoiceBand], tol: int = 10) -> List[int
 
 
 def _classify_system_bands(
-    sys_bin: np.ndarray, sub_bands: List[Tuple[int, int]]
+    sys_bin: np.ndarray,
+    sub_bands: List[Tuple[int, int]],
+    sys_gray: Optional[np.ndarray] = None,
+    rapid_ocr: object = None,
 ) -> Tuple[List[VoiceBand], List[Tuple[int, int]]]:
     """Separate music voice rows (S/A/T/B) from lyric rows inside a choral system."""
     if not sub_bands:
         return [], []
+    ocr_cache: dict[tuple[int, int], Optional[bool]] = {}
 
-    # Score each band by vertical barline density + height, excluding prose/lyric bands
-    candidates: List[Tuple[int, int, int, List[int], bool]] = []
+    # Score each band by vertical barline density + narrow isolated-glyph ratio + optional OCR check
+    candidates: List[Tuple[int, int, int, List[int], bool, float, float, int]] = []
     for ys, ye in sub_bands:
         bh = ye - ys
         if bh < 6:
             continue
         sub = sys_bin[ys:ye, :]
+        wr, nr, ng = compute_band_music_features(sub)
         is_text = _is_text_like_band(sub)
         bars = [] if is_text else _detect_barlines_in_band(sub)
-        candidates.append((ys, ye, len(bars), bars, is_text))
+        candidates.append((ys, ye, len(bars), bars, is_text, wr, nr, ng))
 
-    # Music voice bands are >= 22px tall, non-text, and contain multiple barlines (>= 3)
-    voice_cands = [c for c in candidates if not c[4] and (c[1] - c[0]) >= 22 and c[2] >= 3]
-    if len(voice_cands) < 2:
+    def _ocr_check(ys: int, ye: int) -> Optional[bool]:
+        if rapid_ocr is None or sys_gray is None:
+            return None
+        key = (ys // 16, ye // 16)
+        if key not in ocr_cache:
+            ocr_cache[key] = ocr_band_is_music(sys_gray[ys:ye, :], rapid_ocr)
+        return ocr_cache[key]
+
+    def _is_voice_cand(c: Tuple[int, int, int, List[int], bool, float, float, int]) -> bool:
+        ys, ye, cnt, _bars, is_text, wr, nr, ng = c
+        if is_text or (ye - ys) < 20 or ng < 4:
+            return False
+        if cnt >= 2 and nr >= 0.72:
+            return True
+        if cnt >= 1 and nr >= 0.92 and wr <= 0.05 and ng >= 10:
+            return True
+        if cnt >= 1 and nr >= 0.86 and wr <= 0.06 and ng >= 8:
+            verdict = _ocr_check(ys, ye)
+            return True if verdict is None else verdict
+        if cnt == 0 and nr >= 0.90 and wr <= 0.05 and ng >= 10:
+            return bool(_ocr_check(ys, ye))
+        return False
+
+    voice_cands = [c for c in candidates if _is_voice_cand(c)]
+    if len(voice_cands) < 1:
         voice_cands = [c for c in candidates if not c[4] and (c[1] - c[0]) >= 20 and c[2] >= 2]
     if len(voice_cands) >= 1:
         # Keep top 4 if more than 4 (e.g. beams/dots detached slightly)
         if len(voice_cands) > 4:
             voice_cands = sorted(
-                sorted(voice_cands, key=lambda c: c[2], reverse=True)[:4],
+                sorted(voice_cands, key=lambda c: (c[2], c[6]), reverse=True)[:4],
                 key=lambda c: c[0],
             )
         label_map = {
@@ -415,14 +394,14 @@ def _classify_system_bands(
         labels = label_map.get(len(voice_cands), [f"V{i+1}" for i in range(len(voice_cands))])
         voice_bands = [
             VoiceBand(y_start=ys, y_end=ye, label=lbl, barline_xs=bars)
-            for (ys, ye, _cnt, bars, _is_txt), lbl in zip(voice_cands, labels)
+            for (ys, ye, _cnt, bars, _is_txt, _wr, _nr, _ng), lbl in zip(voice_cands, labels)
         ]
         shared_bars = _consensus_barlines(voice_bands)
         if len(shared_bars) >= 2:
             for vb in voice_bands:
                 vb.barline_xs = list(shared_bars)
         voice_set = {(vb.y_start, vb.y_end) for vb in voice_bands}
-        lyric_bands = [(ys, ye) for ys, ye, _cnt, _bars, _is_txt in candidates if (ys, ye) not in voice_set]
+        lyric_bands = [(ys, ye) for ys, ye, _cnt, _bars, _is_txt, _wr, _nr, _ng in candidates if (ys, ye) not in voice_set]
         return voice_bands, lyric_bands
 
     # Fallback: treat all reasonably tall bands except last as voice bands if 4+ bands exist
@@ -430,12 +409,12 @@ def _classify_system_bands(
         labels = ["S", "A", "T", "B"]
         voice_bands = [
             VoiceBand(y_start=ys, y_end=ye, label=lbl, barline_xs=bars)
-            for (ys, ye, _cnt, bars, _is_txt), lbl in zip(candidates[:4], labels)
+            for (ys, ye, _cnt, bars, _is_txt, _wr, _nr, _ng), lbl in zip(candidates[:4], labels)
         ]
-        lyric_bands = [(ys, ye) for ys, ye, _cnt, _bars, _is_txt in candidates[4:]]
+        lyric_bands = [(ys, ye) for ys, ye, _cnt, _bars, _is_txt, _wr, _nr, _ng in candidates[4:]]
         return voice_bands, lyric_bands
 
-    return [], [(ys, ye) for ys, ye, _cnt, _bars, _is_txt in candidates]
+    return [], [(ys, ye) for ys, ye, _cnt, _bars, _is_txt, _wr, _nr, _ng in candidates]
 
 
 def _suppress_watermark_and_decorative_border(gray_img: np.ndarray, ink_cutoff: int = 130) -> np.ndarray:
@@ -467,22 +446,22 @@ def _suppress_watermark_and_decorative_border(gray_img: np.ndarray, ink_cutoff: 
     return cleaned
 
 
-def segment_page(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
+def segment_page(gray_img: np.ndarray, page_index: int = 0, rapid_ocr: object = None) -> PageLayout:
     """Segment a preprocessed grayscale page into header crop and choral Not Angka systems."""
-    layout = _segment_page_core(gray_img, page_index=page_index)
+    layout = _segment_page_core(gray_img, page_index=page_index, rapid_ocr=rapid_ocr)
     if layout.systems:
         return layout
 
     # Fallback for pages with heavy grey watermarks or decorative note-frame borders that defeat Otsu
     cleaned = _suppress_watermark_and_decorative_border(gray_img, ink_cutoff=130)
-    fallback = _segment_page_core(cleaned, page_index=page_index)
+    fallback = _segment_page_core(cleaned, page_index=page_index, rapid_ocr=rapid_ocr)
     return fallback if fallback.systems else layout
 
 
-def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
+def _segment_page_core(gray_img: np.ndarray, page_index: int = 0, rapid_ocr: object = None) -> PageLayout:
     """Core horizontal-projection and barline-based page segmentation."""
     h, w = gray_img.shape[:2]
-    _, raw_binary_inv = cv2.threshold(gray_img, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    raw_binary_inv = binarize_page_safe(gray_img)
     binary_inv, stripped_mask, h_divider_ys = _strip_borders_and_graphics(raw_binary_inv)
 
     # Whiten out stripped borders and large illustrations on a working grayscale copy for system crops
@@ -493,17 +472,45 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
     if not bands:
         return PageLayout(page_index=page_index, image=gray_img, header_crop=clean_gray, systems=[])
 
-    # Identify which non-text bands contain barlines -> anchors of musical systems
-    bar_counts = []
+    # Identify which non-text bands are musical rows (barlines + narrow isolated glyphs + optional OCR check)
+    band_bars_all: List[List[int]] = []
+    band_feats: List[Tuple[float, float, int]] = []
+    band_is_text: List[bool] = []
     for ys, ye in bands:
-        if (ye - ys) < 22 or _is_text_like_band(binary_inv[ys:ye, :]):
-            bar_counts.append(0)
-        else:
-            bar_counts.append(len(_detect_barlines_in_band(binary_inv[ys:ye, :])))
+        if (ye - ys) < 20:
+            band_bars_all.append([])
+            band_feats.append((1.0, 0.0, 0))
+            band_is_text.append(True)
+            continue
+        sub = binary_inv[ys:ye, :]
+        wr, nr, ng = compute_band_music_features(sub)
+        is_txt = _is_text_like_band(sub)
+        band_feats.append((wr, nr, ng))
+        band_is_text.append(is_txt)
+        band_bars_all.append([] if is_txt else _detect_barlines_in_band(sub))
 
-    music_band_indices = [idx for idx, cnt in enumerate(bar_counts) if cnt >= 3]
+    music_band_indices: List[int] = []
+    for idx, (ys, ye) in enumerate(bands):
+        if band_is_text[idx] or (ye - ys) < 20:
+            continue
+        cnt = len(band_bars_all[idx])
+        wr, nr, ng = band_feats[idx]
+        if cnt >= 2 and nr >= 0.72 and ng >= 6:
+            music_band_indices.append(idx)
+        elif cnt >= 1 and nr >= 0.92 and wr <= 0.05 and ng >= 10:
+            music_band_indices.append(idx)
+        elif cnt >= 1 and nr >= 0.86 and wr <= 0.06 and ng >= 10:
+            if rapid_ocr is not None:
+                verdict = ocr_band_is_music(clean_gray[ys:ye, :], rapid_ocr)
+                if verdict is False:
+                    continue
+            music_band_indices.append(idx)
+        elif cnt == 0 and nr >= 0.90 and wr <= 0.05 and ng >= 10 and rapid_ocr is not None:
+            if ocr_band_is_music(clean_gray[ys:ye, :], rapid_ocr) is True:
+                music_band_indices.append(idx)
+
     if not music_band_indices:
-        music_band_indices = [idx for idx, cnt in enumerate(bar_counts) if cnt >= 2]
+        music_band_indices = [idx for idx, b in enumerate(band_bars_all) if len(b) >= 2]
 
     if not music_band_indices:
         return PageLayout(page_index=page_index, image=gray_img, header_crop=clean_gray, systems=[])
@@ -574,9 +581,13 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
                 )
                 if n_letters >= 12:
                     wide_text_bands.append((by0, by1))
-        has_stacked_verses = any(
-            (wide_text_bands[k + 1][0] - wide_text_bands[k][1]) <= max(28, int(h * 0.010))
-            for k in range(len(wide_text_bands) - 1)
+        has_stacked_verses = (
+            len(wide_text_bands) >= 3
+            or (
+                len(wide_text_bands) == 2
+                and not _bars_match(band_bars[prev_idx], band_bars[idx])
+                and (wide_text_bands[1][0] - wide_text_bands[0][1]) <= max(28, int(h * 0.010))
+            )
         )
         # If a continuous vertical ChoirStaff bracket in the left margin joins prev_idx and idx,
         # they belong to the same choral system regardless of intervening expression/crescendo rows.
@@ -588,8 +599,10 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
             has_left_bracket = False
         # Belongs to the same system if no divider/multi-verse break, within intra-system gap, barlines align, and cluster < 4
         same_bars = _bars_match(band_bars[prev_idx], band_bars[idx])
+        has_inter_lyric_without_bars = bool(wide_text_bands) and not same_bars and not has_left_bracket
         if (
             not has_divider
+            and not has_inter_lyric_without_bars
             and (has_left_bracket or not has_stacked_verses)
             and len(prev_cluster) < 4
             and gap <= int(h * 0.068)
@@ -646,7 +659,9 @@ def _segment_page_core(gray_img: np.ndarray, page_index: int = 0) -> PageLayout:
         # Recompute sub-bands inside crop for accurate voice/lyric classification
         crop_bin = binary_inv[y_start:y_end, :]
         sub_bands = _find_ink_bands(crop_bin, min_row_density=0.008, merge_gap=3)
-        voice_bands, lyric_bands = _classify_system_bands(crop_bin, sub_bands)
+        voice_bands, lyric_bands = _classify_system_bands(
+            crop_bin, sub_bands, sys_gray=crop, rapid_ocr=rapid_ocr
+        )
 
         systems.append(
             SystemCrop(

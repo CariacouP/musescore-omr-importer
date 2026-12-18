@@ -7,7 +7,7 @@ from pathlib import Path
 from omr_engines.base import OmrEngine, OmrEngineError, OmrResult, validate_musicxml
 from omr_engines.not_angka.compiler import compile_dsl_to_musicxml
 from omr_engines.not_angka.dsl import parse_dsl
-from omr_engines.not_angka.ocr_opencv import find_tesseract, scan_with_opencv
+from omr_engines.not_angka.ocr_opencv import _get_rapidocr, find_tesseract, scan_with_opencv
 from omr_engines.not_angka.preprocess import (
     load_grayscale_image,
     preprocess_page_image,
@@ -47,11 +47,12 @@ class NotAngkaEngine(OmrEngine):
                 "NotAngkaEngine requires opencv-python, numpy, and rapidocr (or tesseract)."
             )
 
+        rapid_ocr = _get_rapidocr()
         layouts = []
         for idx, img_path in enumerate(image_paths):
             gray = load_grayscale_image(str(img_path))
             pre = preprocess_page_image(gray)
-            layouts.append(segment_page(pre, page_index=idx))
+            layouts.append(segment_page(pre, page_index=idx, rapid_ocr=rapid_ocr))
 
         dsl_text = scan_with_opencv(layouts)
         score = parse_dsl(dsl_text)

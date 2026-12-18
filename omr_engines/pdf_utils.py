@@ -12,7 +12,9 @@ SUPPORTED_PDF_EXTS = {".pdf"}
 SUPPORTED_EXTS = SUPPORTED_IMAGE_EXTS | SUPPORTED_PDF_EXTS
 
 
-def render_pdf_to_images(pdf_path: Path, target_dir: Path, dpi: int = 300) -> list[Path]:
+def render_pdf_to_images(
+    pdf_path: Path, target_dir: Path, dpi: int = 300, max_dim: int = 3800
+) -> list[Path]:
     """Render each page of a PDF file into high-resolution PNG images via pypdfium2."""
     try:
         import pypdfium2 as pdfium  # type: ignore[import-untyped]
@@ -22,7 +24,7 @@ def render_pdf_to_images(pdf_path: Path, target_dir: Path, dpi: int = 300) -> li
         ) from exc
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    scale = dpi / 72.0
+    base_scale = dpi / 72.0
     rendered: list[Path] = []
     doc = pdfium.PdfDocument(str(pdf_path))
     try:
@@ -32,6 +34,11 @@ def render_pdf_to_images(pdf_path: Path, target_dir: Path, dpi: int = 300) -> li
         for idx in range(page_count):
             page = doc[idx]
             try:
+                pw, ph = float(page.get_width()), float(page.get_height())
+                scale = base_scale
+                longest = max(pw, ph)
+                if max_dim > 0 and longest * scale > max_dim:
+                    scale = max_dim / longest
                 bitmap = page.render(scale=scale)
                 pil_image = bitmap.to_pil()
                 out_img = target_dir / f"page_{idx + 1:03d}.png"
